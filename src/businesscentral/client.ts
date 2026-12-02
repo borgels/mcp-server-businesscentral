@@ -8,6 +8,14 @@ export interface BusinesscentralClientOptions {
   /** API base URL. When omitted, read from BC_BASE_URL in `credentialEnv`. */
   baseUrl?: string;
   /**
+   * User name for an installation reached over the internet at an IT provider or the company itself (NAV or Business
+   * Central on-premises with NavUserPassword). When given, the key is sent as Basic `username:apiKey` (the web service
+   * access key or the password), and the base URL may be any https address that is not local (see assertSafeBaseUrl).
+   * When omitted, read from BC_USERNAME in `credentialEnv`; when neither is set, the key is a bearer token for
+   * Business Central online, sent to Microsoft's API host only.
+   */
+  username?: string;
+  /**
    * Where omitted credentials (apiKey, baseUrl) are read from. Defaults to
    * process.env for the standalone server. The gateway passes `{}`, so an
    * embedded instance only ever uses the credentials it was given.
@@ -110,6 +118,8 @@ export interface UpstreamClient {
   patchBinary<T>(path: string, bytes: Uint8Array, etag?: string): Promise<T>;
   /** DELETE with If-Match: the etag of the record as just read. */
   delete<T>(path: string, etag: string): Promise<T>;
+  /** GET below the web services root (`…/ODataV4`) instead of the API root: the company's published web services. */
+  getWebService<T>(path: string, query?: Record<string, QueryValue>): Promise<T>;
 }
 
 /**
@@ -123,6 +133,7 @@ export function readOnlyClient(client: UpstreamClient, toolName: string): Upstre
   };
   return {
     get: (path, query) => client.get(path, query),
+    getWebService: (path, query) => client.getWebService(path, query),
     post: refuse('POST'),
     patch: refuse('PATCH'),
     patchBinary: refuse('PATCH'),
@@ -146,7 +157,11 @@ export function readOnlyClient(client: UpstreamClient, toolName: string): Upstre
 export class BusinesscentralClient implements UpstreamClient {
   readonly redactor: SecretRedactor;
   private readonly apiKey?: string;
+  private readonly username?: string;
   readonly baseUrl?: string;
+  /** The API root (`…/api/v2.0`) the entity tools use, and the web services root (`…/ODataV4`) when it can be told. */
+  private readonly apiRoot?: string;
+  private readonly webServiceRoot?: string;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
@@ -159,11 +174,22 @@ export class BusinesscentralClient implements UpstreamClient {
   constructor(options: BusinesscentralClientOptions = {}) {
     const credentialEnv = options.credentialEnv ?? process.env;
     this.apiKey = options.apiKey ?? readEnvString('BC_API_KEY', credentialEnv);
+    const username = options.username ?? readEnvString('BC_USERNAME', credentialEnv);
+    if (username !== undefined) {
+      this.username = checkedUsername(username);
+    }
     this.redactor = new SecretRedactor().addHeader(API_KEY_HEADER).addSecret(this.apiKey);
+    if (this.username !== undefined && this.apiKey !== undefined) {
+      // The Basic value carries the key in base64: it is masked like the key itself.
+      this.redactor.addSecret(basicCredential(this.username, this.apiKey));
+    }
     const baseUrl = options.baseUrl ?? readEnvString('BC_BASE_URL', credentialEnv);
     if (baseUrl !== undefined) {
       this.baseUrl = trimTrailingSlash(baseUrl);
-      assertSafeBaseUrl(this.baseUrl);
+      assertSafeBaseUrl(this.baseUrl, this.username !== undefined);
+      const roots = serviceRoots(this.baseUrl);
+      this.apiRoot = roots.api;
+      this.webServiceRoot = roots.webServices;
     }
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = intOption('timeoutMs', options.timeoutMs, 'BC_TIMEOUT_MS', 30_000, 1, MAX_TIMER_MS);
@@ -204,12 +230,19 @@ export class BusinesscentralClient implements UpstreamClient {
     return this.request<T>('DELETE', this.buildUrl(path), undefined, { 'If-Match': ifMatch(etag) });
   }
 
-  buildUrl(path: string, query?: Record<string, QueryValue>): string {
-    if (!this.baseUrl) {
+  async getWebService<T>(path: string, query?: Record<string, QueryValue>): Promise<T> {
+    if (this.baseUrl !== undefined && this.webServiceRoot === undefined) {
+      throw new Error('The web service tools need BC_BASE_URL to end in /api/v2.0 or /ODataV4.');
+    }
+    return this.request<T>('GET', this.buildUrl(path, query, this.webServiceRoot));
+  }
+
+  buildUrl(path: string, query?: Record<string, QueryValue>, root: string | undefined = this.apiRoot): string {
+    if (!this.baseUrl || !root) {
       throw new Error('Missing BC_BASE_URL. Set it in the MCP server environment.');
     }
     const normalizedPath = path.startsWith('/') ? path : `/${path}`;
-    const url = new URL(`${this.baseUrl}${normalizedPath}`);
+    const url = new URL(`${root}${normalizedPath}`);
 
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value === undefined || value === null || value === '') {
@@ -228,8 +261,9 @@ export class BusinesscentralClient implements UpstreamClient {
     return {
       Accept: 'application/json',
       'User-Agent': USER_AGENT,
-      // The API key is a bearer access token for the tenant (Microsoft Entra, client credentials).
-      [API_KEY_HEADER]: `Bearer ${this.apiKey}`,
+      // With a user name: NavUserPassword at an installation reached over the internet, the key being the web service
+      // access key or the password. Without: a bearer access token for the tenant (Microsoft Entra, client credentials).
+      [API_KEY_HEADER]: this.username !== undefined ? `Basic ${basicCredential(this.username, this.apiKey)}` : `Bearer ${this.apiKey}`,
     };
   }
 
@@ -558,7 +592,88 @@ function trimTrailingSlash(value: string): string {
   return value.slice(0, end);
 }
 
-function assertSafeBaseUrl(baseUrl: string): void {
+/**
+ * The user name for Basic: printable ASCII without a colon (it separates the name from the key), 1 to 100 characters.
+ * A NAV user name may hold a backslash (a domain before the name) and spaces. The name is not quoted in the refusal.
+ */
+function checkedUsername(value: string): string {
+  const name = value.trim();
+  if (name.length === 0 || name.length > 100 || !/^[ -~]+$/.test(name) || name.includes(':')) {
+    throw new ConfigError('BC_USERNAME must be 1 to 100 printable characters without a colon.');
+  }
+  return name;
+}
+
+/** The Basic credential: base64 of `username:key`. */
+export function basicCredential(username: string, key: string): string {
+  return Buffer.from(`${username}:${key}`, 'utf8').toString('base64');
+}
+
+/**
+ * The two roots below one installation: the API root (`…/api/v2.0`) the entity tools use, and the web services root
+ * (`…/ODataV4`) for the company's published pages and queries. A base URL ending in either gives the other; one
+ * ending in neither is the API root as given (as before), with no web services root.
+ */
+export function serviceRoots(baseUrl: string): { api: string; webServices?: string } {
+  const api = /\/api\/v2\.0$/i;
+  const odata = /\/ODataV4$/i;
+  if (api.test(baseUrl)) return { api: baseUrl, webServices: baseUrl.replace(api, '/ODataV4') };
+  if (odata.test(baseUrl)) return { api: baseUrl.replace(odata, '/api/v2.0'), webServices: baseUrl };
+  return { api: baseUrl };
+}
+
+/**
+ * Whether a host is local: a name for this machine or a local network, or an IP literal in a loopback, private,
+ * link-local, shared, unspecified or multicast range. An installation reached over the internet is never one of them.
+ * A public name that resolves to a local address is the embedding host's to refuse: it controls the network the
+ * server runs in.
+ */
+export function isLocalHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.home.arpa')
+  ) {
+    return true;
+  }
+  // A bare name only resolves on a local network.
+  if (!host.includes('.') && !host.includes(':')) return true;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const a = Number(v4[1]);
+    const b = Number(v4[2]);
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    );
+  }
+  if (host.includes(':')) {
+    // IPv6: loopback, unspecified, unique local (fc00::/7), link-local (fe80::/10), multicast, and IPv4-mapped or
+    // IPv4-compatible forms (which can carry a local IPv4 address).
+    return (
+      host === '::1' ||
+      host === '::' ||
+      /^f[cd]/.test(host) ||
+      /^fe[89ab]/.test(host) ||
+      host.startsWith('ff') ||
+      host.startsWith('::ffff:') ||
+      /^::\d/.test(host) ||
+      host.startsWith('64:ff9b:')
+    );
+  }
+  return false;
+}
+
+function assertSafeBaseUrl(baseUrl: string, hosted: boolean): void {
   let parsed: URL;
   try {
     parsed = new URL(baseUrl);
@@ -570,8 +685,18 @@ function assertSafeBaseUrl(baseUrl: string): void {
     throw new ConfigError('BC_BASE_URL must not contain credentials, a query string or a fragment.');
   }
 
-  // https to the exact API host, on the default port. No loopback, no subdomain, no override: on every surface.
   const host = parsed.hostname.toLowerCase();
+  if (hosted) {
+    // An installation at an IT provider: any https address and port reached over the internet, never a local one.
+    if (parsed.protocol === 'https:' && !isLocalHost(host)) {
+      return;
+    }
+    throw new ConfigError(
+      'Refusing to send the key to that address: with BC_USERNAME, BC_BASE_URL must be an https address that is not local.',
+    );
+  }
+
+  // https to the exact API host, on the default port. No loopback, no subdomain, no override: on every surface.
   if (parsed.protocol === 'https:' && parsed.port === '' && UPSTREAM_HOSTS.includes(host)) {
     return;
   }

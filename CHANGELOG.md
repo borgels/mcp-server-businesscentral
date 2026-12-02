@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.0
+
+- An installation at an IT provider reached over the internet (NAV or Business
+  Central on-premises with NavUserPassword, #30): with `BC_USERNAME` (or
+  `username` in the gateway) the key is sent as Basic `username:key`, the key
+  being the web service access key or the password. The base URL may then be
+  any https address and port that is not local (no `localhost`, bare names,
+  `.local`, or loopback, private, link-local, shared or multicast IP
+  literals). Without a user name nothing changes: a bearer token, to
+  Microsoft's API host only. The Basic value is masked like the key.
+- The base URL may end in `/api/v2.0` (as before) or `/ODataV4`; the other root
+  is derived from it. The entity tools need API v2.0 (Business Central 17 and
+  later).
+- The company's published web services, in all three set-ups:
+  `list_web_services` (the companies and the readable services, by name only)
+  and `read_web_service` (records from one service in one company, with
+  `filter`, `select`, `top`, `skip` and `skipToken`; `broad`). Reads only:
+  changes through a published page are not offered, since a page can change
+  what the change tools never touch.
+
 ## 0.5.0
 
 - Changes in batch (`src/batch.ts`, from the server template): new tools

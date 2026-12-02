@@ -39,7 +39,7 @@ const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
 describe('the tool table', () => {
-  it('has fixed reads and non-destructive changes, and no broad tool', () => {
+  it('has fixed reads and non-destructive changes, and one broad tool', () => {
     const reads = businesscentralToolCatalog.filter(entry => entry.riskLevel === 'read').map(entry => entry.name);
     const changes = businesscentralToolCatalog.filter(entry => entry.riskLevel !== 'read').map(entry => entry.name);
     expect(reads.sort()).toEqual(
@@ -64,6 +64,8 @@ describe('the tool table', () => {
         'list_sales_orders',
         'list_sales_quotes',
         'list_vendors',
+        'list_web_services',
+        'read_web_service',
       ].sort(),
     );
     expect(changes.sort()).toEqual(
@@ -97,7 +99,8 @@ describe('the tool table', () => {
       ].sort(),
     );
     for (const entry of businesscentralToolCatalog) {
-      expect(entry.broad, entry.name).toBe(false);
+      // Only the read of a published web service chosen by its input is broad (test/hosted.test.ts).
+      expect(entry.broad, entry.name).toBe(entry.name === 'read_web_service');
       expect(entry.riskLevel, entry.name).not.toBe('destructive');
       if (entry.riskLevel === 'read') {
         expect(
@@ -195,7 +198,7 @@ describe('MCP server', () => {
     const { tools } = await mcpClient.listTools();
     expect(tools.map(tool => tool.name).sort()).toEqual(BC_TOOLS.map(tool => tool.name).sort());
     for (const tool of tools) {
-      const read = /^businesscentral_(list|get)_/.test(tool.name);
+      const read = /^businesscentral_(list|get|read)_/.test(tool.name);
       expect(tool.annotations?.readOnlyHint, tool.name).toBe(read);
       expect(tool.annotations?.destructiveHint, tool.name).toBe(false);
     }

@@ -137,6 +137,13 @@ export interface BusinesscentralGatewayOptions extends Omit<BusinesscentralClien
   /** API base URL of this instance. Required; never read from the environment. */
   baseUrl: string;
   /**
+   * User name for an installation at an IT provider reached over the internet (NAV or Business Central on-premises
+   * with NavUserPassword). Given, `apiKey` is the web service access key or the password, sent as Basic, and
+   * `baseUrl` may be any https address that is not local, ending in `/api/v2.0` or `/ODataV4`. Omitted, `apiKey` is a
+   * bearer token for Business Central online. Never read from the environment.
+   */
+  username?: string;
+  /**
    * Instance policy from the host. When given, the instance reads no policy
    * or audit variables from the environment (see InstancePolicy). A host
    * serving several tenants should always pass it.
@@ -277,6 +284,10 @@ export function createBusinesscentralGateway(options: BusinesscentralGatewayOpti
 function buildGateway(options: BusinesscentralGatewayOptions, apiKey: string) {
   const baseUrl = requiredCredential(options, 'baseUrl');
   const { policy: hostPolicy, ...clientOptions } = options;
+  const username: unknown = (options as Partial<BusinesscentralGatewayOptions>).username;
+  if (username !== undefined && typeof username !== 'string') {
+    throw new ConfigError('createBusinesscentralGateway: options.username must be a string when given.');
+  }
   const policy =
     hostPolicy === undefined ? undefined : resolveInstancePolicy(hostPolicy, BC_TOOLS.map(tool => tool.name));
   if (policy === undefined) {
