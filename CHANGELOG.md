@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.0
+
+- Changes in batch (`src/batch.ts`, from the server template): new tools
+  `update_items`, `create_items`, `create_customers`, `update_customers`,
+  `create_vendors`, `update_vendors` and `register_customer_payments` take
+  `companyId` and `items`, 1 to 200 rows. Every row is checked before anything
+  is sent. The rows go through Business Central's `$batch`, 50 per request (with `Prefer: odata.continue-on-error`),
+  each on its own. The answer has one outcome per row: `ok`, `failed` (refused
+  with a 4xx, with the status and Business Central's error code) or `unknown`
+  (may have been carried out). Only a batch in which every row failed is an
+  error.
+- Gateway catalog and tool definitions: `batch: { itemsField, maxItems,
+  itemLogFields }` on a batch tool. `MAX_BATCH_ITEMS` and the outcome types are
+  exported from `./gateway`. A withheld batch result says that its rows may
+  have been carried out.
+
 ## 0.4.3
 
 - A line dimension goes to the documented path again
