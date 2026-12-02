@@ -29,6 +29,8 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for the Dynam
 | `businesscentral_list_journals` / `list_journal_lines` | General journal batches and their unposted lines. |
 | `businesscentral_list_dimensions` | Dimensions with their values. |
 | `businesscentral_list_customer_payment_journals` / `list_customer_payments` | Customer payment journals and their unposted payments. |
+| `businesscentral_list_web_services` | The companies and the published web services (pages and queries) that can be read, by name only. |
+| `businesscentral_read_web_service` | Records from one published web service in one company, e.g. one the company published itself. Broad: the input chooses what is read. |
 
 Changes (writes on only):
 
@@ -53,6 +55,20 @@ Changes (writes on only):
 Refusals start with `Refused:` (`Refused: only a draft can be deleted.`, `Refused: only a posted invoice can be sent.`, `Refused: give either an id or a number for the customer.`, `Refused: nothing to change.`, `Refused: the file content is not valid base64 or is too large.`).
 
 `BC_API_KEY` is a bearer access token for the tenant from Microsoft Entra (client credentials, `https://api.businesscentral.dynamics.com/.default`), and `BC_BASE_URL` is `https://api.businesscentral.dynamics.com/v2.0/<tenant id>/<environment>/api/v2.0`. The app must be set up in Business Central on the page Microsoft Entra Applications, with a permission set: D365 READ for reads only, D365 BUS FULL ACCESS for the changes. Microsoft does not allow SUPER for an app.
+
+### NAV or Business Central at an IT provider
+
+An installation that runs at an IT provider (or at the company itself) and publishes its web services on an https address reached over the internet can be connected directly, with NavUserPassword:
+
+- `BC_USERNAME`: the user in NAV or Business Central.
+- `BC_API_KEY`: that user's web service access key (or password; at least 16 characters).
+- `BC_BASE_URL`: the API root, `https://<host>:<port>/<instance>/api/v2.0`, or the web services root, `https://<host>:<port>/<instance>/ODataV4`. The other root is derived from it.
+
+The key is sent as Basic. The address must be https and not local: `localhost`, bare names, `.local`, `.internal` and loopback, private, link-local, shared and multicast IP literals are refused. A public name that resolves to a local address is for the embedding host to refuse, since it controls the network the server runs in. The entity tools need API v2.0 (Business Central 17 and later); older NAV versions are read through their published web services. An installation that cannot be reached from outside is not covered by this server alone.
+
+### Published web services
+
+`list_web_services` reads the service document and the companies under the web services root, and `read_web_service` reads one entity set (a published page or query) in one company. Service names must be plain names (letters, digits and underscores); the company name is quoted and encoded. They are reads only: a published page can change things the change tools never touch (bank details, setup), and that cannot be told from its name, so no change goes through them. Even a read runs the page's own code (its triggers on opening and reading a record), and a published page can read what the entity tools deliberately leave out, such as vendor bank accounts; that is why `read_web_service` is broad. Multi-tenant on-premises installations (`?tenant=`) are not supported.
 
 ## Quick start
 
@@ -125,7 +141,8 @@ Configuration is read from the environment (see `.env.example`). Invalid numbers
 | Variable | Default | Description |
 |---|---|---|
 | `BC_API_KEY` | – | **Required.** A bearer access token for Business Central from Microsoft Entra (see Authentication). |
-| `BC_BASE_URL` | – | **Required.** `https://api.businesscentral.dynamics.com/v2.0/<tenant id>/<environment>/api/v2.0`. Any other host, port, scheme or subdomain is refused; there is no override. |
+| `BC_BASE_URL` | – | **Required.** `https://api.businesscentral.dynamics.com/v2.0/<tenant id>/<environment>/api/v2.0`. Without `BC_USERNAME`, any other host, port, scheme or subdomain is refused; there is no override. With `BC_USERNAME`, any https address that is not local (see [NAV or Business Central at an IT provider](#nav-or-business-central-at-an-it-provider)). |
+| `BC_USERNAME` | – | User name for NavUserPassword at an installation at an IT provider. Set, `BC_API_KEY` is the web service access key or password and is sent as Basic. |
 | `BC_TIMEOUT_MS` | `30000` | Timeout per request attempt. |
 | `BC_MAX_CONCURRENCY` | `4` | Maximum concurrent upstream requests. |
 | `BC_MAX_RESPONSE_BYTES` | `10485760` | Largest response body read (at most 100 MB). |

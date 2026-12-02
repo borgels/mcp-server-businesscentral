@@ -34,6 +34,7 @@ import { checkInputPolicy, checkToolPolicy, isToolDisabled, redactInScope, runIn
 import { batchChangedNothing, batchItems, batchSummary, MAX_BATCH_ITEMS, type BatchOutcome } from '../batch.js';
 import { BC_BATCH_CHUNK, companyPath, sendBatch, type BatchRequest } from '../businesscentral/batches.js';
 import { guid } from '../businesscentral/items.js';
+import { listWebServices, readWebService, SELECT_LIST, WEB_SERVICE_NAME } from '../businesscentral/web-services.js';
 
 const guidSchema = z
   .string()
@@ -66,7 +67,9 @@ type ToolAnnotations = typeof READ_TOOL_ANNOTATIONS | typeof WRITE_TOOL_ANNOTATI
 /**
  * One upstream request a tool may make: `read` or `write`, the HTTP method
  * and the path template relative to the base URL (`{name}` marks a
- * caller-supplied segment). Published in the gateway tool catalog so a host
+ * caller-supplied segment). A path under `/ODataV4` is below the web services
+ * root instead: the base URL with its last segment `/api/v2.0` replaced by
+ * `/ODataV4`. Published in the gateway tool catalog so a host
  * can see what each tool touches; keep it in step with the handler.
  */
 export interface UpstreamOperation {
@@ -432,6 +435,55 @@ const MORE_READS: ToolDefinition[] = [
     upstream: [{ access: 'read', method: 'GET', path: '/companies({companyId})/customerPaymentJournals({journalId})/customerPayments' }],
     handler: async (client, input) =>
       listNested(client, { parent: 'customerPaymentJournals', child: 'customerPayments' }, input.journalId as string, input as never),
+  }),
+];
+
+/**
+ * The company's own published web services (pages and queries as OData v4), below the web services root: in Business
+ * Central online, and in NAV or Business Central at an IT provider. Reads only (src/businesscentral/web-services.ts).
+ */
+const WEB_SERVICE_READS: ToolDefinition[] = [
+  defineTool({
+    name: 'businesscentral_list_web_services',
+    title: 'List published web services (Business Central)',
+    description:
+      'The companies in the installation and the web services published in it that can be read (pages and queries), by name. Use a name with read_web_service. Names only, no records.',
+    inputShape: {},
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Fetched published web services.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/ODataV4/' },
+      { access: 'read', method: 'GET', path: '/ODataV4/Company' },
+    ],
+    handler: async client => listWebServices(client),
+  }),
+  defineTool({
+    name: 'businesscentral_read_web_service',
+    title: 'Read a published web service (Business Central)',
+    description:
+      "Records from one published web service (a page or query the company has published, e.g. its own) in one company. Paged with top and skip, or with skipToken when an answer has nextSkipToken; filter is an OData $filter and select a comma-separated list of the service's fields.",
+    inputShape: {
+      // Not trimmed: a company name is matched exactly, spaces included.
+      company: z.string().min(1).max(100).describe('Company name, exactly as list_web_services returns it.'),
+      service: z
+        .string()
+        .trim()
+        .regex(WEB_SERVICE_NAME, 'Expected the name of a published web service.')
+        .describe('Web service name, as list_web_services returns it.'),
+      top: listShape.top,
+      skip: listShape.skip,
+      filter: z.string().trim().min(1).max(500).optional().describe("OData $filter on the service's fields, e.g. \"No eq '10000'\"."),
+      select: z.string().trim().regex(SELECT_LIST, 'Expected field names separated by commas.').optional().describe('Fields to return, separated by commas.'),
+      skipToken: listShape.skipToken,
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Fetched records from a published web service.',
+    upstream: [{ access: 'read', method: 'GET', path: "/ODataV4/Company('{company}')/{service}" }],
+    // The input chooses what is read: anything the installation publishes.
+    broad: true,
+    handler: async (client, input) => readWebService(client, input as never),
   }),
 ];
 
@@ -898,9 +950,10 @@ export function asBatchOutcome(tool: ToolDefinition, data: unknown): BatchOutcom
 
 /**
  * The tool table: the reads, then the changes. Business Central's permission sets on the app in Business Central are
- * the second fence. No tool reads an entity chosen by its input, so none is broad, and no change is destructive.
+ * the second fence. Only read_web_service reads what its input chooses (a published web service), so it alone is broad,
+ * and no change is destructive.
  */
-export const BC_TOOLS: ToolDefinition[] = [...BASE_READS, ...MORE_READS, ...CHANGES, ...BATCHES];
+export const BC_TOOLS: ToolDefinition[] = [...BASE_READS, ...MORE_READS, ...WEB_SERVICE_READS, ...CHANGES, ...BATCHES];
 
 export function findTool(name: string): ToolDefinition | undefined {
   return BC_TOOLS.find(tool => tool.name === name);
