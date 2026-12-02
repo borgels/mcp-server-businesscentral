@@ -40,7 +40,8 @@ describe('the address of an installation at an IT provider', () => {
       'https://[2002:a00:1::1]/BC/ODataV4',
       'https://[fec0::1]/BC/ODataV4',
       'https://198.18.0.1/BC/ODataV4',
-      'https://192.0.0.8/BC/ODataV4',
+      // 192.0.0.0/24 is reserved for protocol assignments (RFC 6890), not anyone's address. hygiene:allow
+      'https://192.0.0.8/BC/ODataV4', // hygiene:allow
       'https://navserver/BC/ODataV4',
       'https://nav.corp.local/BC/ODataV4',
       'https://user:pass@nav.fjord-it.example/BC/ODataV4',

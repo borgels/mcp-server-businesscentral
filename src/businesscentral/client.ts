@@ -599,7 +599,7 @@ function trimTrailingSlash(value: string): string {
 function checkedUsername(value: string): string {
   const name = value.trim();
   if (name.length === 0 || name.length > 100 || !/^[ -~]+$/.test(name) || name.includes(':')) {
-    throw new ConfigError('BC_USERNAME must be 1 to 100 printable characters without a colon.');
+    throw new ConfigError('The user name (BC_USERNAME, or username in the gateway) must be 1 to 100 printable characters without a colon.');
   }
   return name;
 }
@@ -688,7 +688,7 @@ function assertSafeBaseUrl(baseUrl: string, hosted: boolean): void {
       return;
     }
     throw new ConfigError(
-      'Refusing to send the key to that address: with BC_USERNAME, BC_BASE_URL must be an https address that is not local.',
+      'Refusing to send the key to that address: with a user name, BC_BASE_URL (baseUrl in the gateway) must be an https address that is not local.',
     );
   }
 
