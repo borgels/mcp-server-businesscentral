@@ -7,7 +7,8 @@
   `username` in the gateway) the key is sent as Basic `username:key`, the key
   being the web service access key or the password. The base URL may then be
   any https address and port that is not local (no `localhost`, bare names,
-  `.local`, or loopback, private, link-local, shared or multicast IP
+  `.local`, `.internal`, `.home.arpa`, or loopback, private, link-local,
+  shared, benchmarking, multicast, IPv4-compatible, 6to4 or NAT64 IP
   literals). Without a user name nothing changes: a bearer token, to
   Microsoft's API host only. The Basic value is masked like the key.
 - The base URL may end in `/api/v2.0` (as before) or `/ODataV4`; the other root

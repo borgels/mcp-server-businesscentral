@@ -68,7 +68,7 @@ The key is sent as Basic. The address must be https and not local: `localhost`, 
 
 ### Published web services
 
-`list_web_services` reads the service document and the companies under the web services root, and `read_web_service` reads one entity set (a published page or query) in one company. Service names must be plain names (letters, digits and underscores); the company name is quoted and encoded. They are reads only: a published page can change things the change tools never touch (bank details, setup), and that cannot be told from its name, so no change goes through them.
+`list_web_services` reads the service document and the companies under the web services root, and `read_web_service` reads one entity set (a published page or query) in one company. Service names must be plain names (letters, digits and underscores); the company name is quoted and encoded. They are reads only: a published page can change things the change tools never touch (bank details, setup), and that cannot be told from its name, so no change goes through them. Even a read runs the page's own code (its triggers on opening and reading a record), and a published page can read what the entity tools deliberately leave out, such as vendor bank accounts; that is why `read_web_service` is broad. Multi-tenant on-premises installations (`?tenant=`) are not supported.
 
 ## Quick start
 

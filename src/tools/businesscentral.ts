@@ -464,7 +464,8 @@ const WEB_SERVICE_READS: ToolDefinition[] = [
     description:
       "Records from one published web service (a page or query the company has published, e.g. its own) in one company. Paged with top and skip, or with skipToken when an answer has nextSkipToken; filter is an OData $filter and select a comma-separated list of the service's fields.",
     inputShape: {
-      company: z.string().trim().min(1).max(100).describe('Company name, as list_web_services returns it.'),
+      // Not trimmed: a company name is matched exactly, spaces included.
+      company: z.string().min(1).max(100).describe('Company name, exactly as list_web_services returns it.'),
       service: z
         .string()
         .trim()

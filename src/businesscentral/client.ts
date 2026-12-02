@@ -653,22 +653,18 @@ export function isLocalHost(hostname: string): boolean {
       (a === 100 && b >= 64 && b <= 127) ||
       (a === 169 && b === 254) ||
       (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
+      (a === 192 && b === 168) ||
+      (a === 192 && b === 0 && Number(v4[3]) === 0) ||
+      (a === 198 && (b === 18 || b === 19))
     );
   }
   if (host.includes(':')) {
     // IPv6: loopback, unspecified, unique local (fc00::/7), link-local (fe80::/10), multicast, and IPv4-mapped or
     // IPv4-compatible forms (which can carry a local IPv4 address).
-    return (
-      host === '::1' ||
-      host === '::' ||
-      /^f[cd]/.test(host) ||
-      /^fe[89ab]/.test(host) ||
-      host.startsWith('ff') ||
-      host.startsWith('::ffff:') ||
-      /^::\d/.test(host) ||
-      host.startsWith('64:ff9b:')
-    );
+    // Everything starting with "::" (unspecified, loopback, IPv4-compatible and IPv4-mapped), unique local (fc00::/7),
+    // link-local and the old site-local (fe80::/10, fec0::/10), multicast, 6to4 (2002::/16) and NAT64 (64:ff9b::/96),
+    // which can carry a local IPv4 address.
+    return host.startsWith('::') || /^f[cd]/.test(host) || /^fe[89a-f]/.test(host) || host.startsWith('ff') || host.startsWith('2002:') || host.startsWith('64:ff9b:');
   }
   return false;
 }

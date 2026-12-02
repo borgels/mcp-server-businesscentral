@@ -51,6 +51,7 @@ export async function listWebServices(client: UpstreamClient): Promise<unknown> 
     client.getWebService<ServiceDocument>('/'),
     client.getWebService<CompanyList>('/Company'),
   ]);
+  // Only entity sets are read, so each is named with its kind; a document without kinds (older installations) lists them as such.
   const services = (Array.isArray(document?.value) ? document.value : [])
     .filter(entry => entry?.kind === undefined || entry.kind === 'EntitySet')
     .map(entry => entry?.name)
@@ -58,7 +59,7 @@ export async function listWebServices(client: UpstreamClient): Promise<unknown> 
   const names = (Array.isArray(companies?.value) ? companies.value : [])
     .map(entry => entry?.Name ?? entry?.name)
     .filter((name): name is string => typeof name === 'string');
-  return { companies: names, webServices: services.map(name => ({ name })) };
+  return { companies: names, webServices: services.map(name => ({ name, kind: 'EntitySet' })) };
 }
 
 export interface WebServiceReadInput {

@@ -36,6 +36,11 @@ describe('the address of an installation at an IT provider', () => {
       'https://[::1]/BC/ODataV4',
       'https://[fd00::1]/BC/ODataV4',
       'https://[::ffff:127.0.0.1]/BC/ODataV4',
+      'https://[::a00:1]/BC/ODataV4',
+      'https://[2002:a00:1::1]/BC/ODataV4',
+      'https://[fec0::1]/BC/ODataV4',
+      'https://198.18.0.1/BC/ODataV4',
+      'https://192.0.0.8/BC/ODataV4',
       'https://navserver/BC/ODataV4',
       'https://nav.corp.local/BC/ODataV4',
       'https://user:pass@nav.fjord-it.example/BC/ODataV4',
@@ -88,6 +93,24 @@ describe('Basic login', () => {
     expect(JSON.stringify(result)).not.toContain(KEY);
   });
 
+  it('does not follow a redirect from the installation, and masks the key on the error path', async () => {
+    const echoed = basicCredential(USER, KEY);
+    const fetchImpl = async (input: string | URL | Request) =>
+      String(input).endsWith('/companies')
+        ? new Response(null, { status: 302, headers: { location: 'https://elsewhere.example/' } })
+        : new Response(`denied ${echoed} ${KEY}`, { status: 401 });
+    const gw = createBusinesscentralGateway({ apiKey: KEY, baseUrl: HOSTED_ODATA, username: USER, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const redirected = await gw.callTool('list_companies', {});
+    expect(redirected.isError).toBe(true);
+    expect(texts(redirected).join(' ')).toMatch(/redirect/);
+    const refused = await gw.callTool('list_web_services', {});
+    expect(refused.isError).toBe(true);
+    for (const result of [redirected, refused]) {
+      expect(JSON.stringify(result)).not.toContain(echoed);
+      expect(JSON.stringify(result)).not.toContain(KEY);
+    }
+  });
+
   it('refuses a user name that is not a string', () => {
     expect(() =>
       createBusinesscentralGateway({ apiKey: KEY, baseUrl: HOSTED_ODATA, username: 42 as unknown as string }),
@@ -115,7 +138,10 @@ describe('the company\'s published web services', () => {
     const result = await gw.callTool('list_web_services', {});
     expect(result.structuredContent).toEqual({
       companies: ['Fjord Fødevarer', "Fjord's Test"],
-      webServices: [{ name: 'Customer' }, { name: 'FjordBatchTracking' }],
+      webServices: [
+        { name: 'Customer', kind: 'EntitySet' },
+        { name: 'FjordBatchTracking', kind: 'EntitySet' },
+      ],
     });
   });
 
@@ -158,7 +184,7 @@ describe('the company\'s published web services', () => {
     });
     const gw = createBusinesscentralGateway({ apiKey: KEY, baseUrl: online, fetchImpl: fetchImpl as unknown as typeof fetch });
     const result = await gw.callTool('list_web_services', {});
-    expect(result.structuredContent).toEqual({ companies: ['CRONUS'], webServices: [{ name: 'Chart_of_Accounts' }] });
+    expect(result.structuredContent).toEqual({ companies: ['CRONUS'], webServices: [{ name: 'Chart_of_Accounts', kind: 'EntitySet' }] });
   });
 
   it('says what to set when the base URL gives no web services root', async () => {
