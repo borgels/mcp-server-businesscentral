@@ -123,8 +123,10 @@ describe('every tool', () => {
     },
   };
 
-  it('covers every read in the table (the changes are in writes.test.ts)', () => {
-    const reads = BC_TOOLS.filter(tool => tool.annotations.readOnlyHint).map(tool => tool.name.replace(/^businesscentral_/, ''));
+  it('covers every read in the table (the changes are in writes.test.ts, the web services in hosted.test.ts)', () => {
+    const reads = BC_TOOLS.filter(tool => tool.annotations.readOnlyHint)
+      .map(tool => tool.name.replace(/^businesscentral_/, ''))
+      .filter(name => !name.endsWith('web_services') && !name.endsWith('web_service'));
     expect(Object.keys(inputs).sort()).toEqual(reads.sort());
   });
 
