@@ -31,6 +31,9 @@ import {
   type SalesKind,
 } from '../businesscentral/writes.js';
 import { checkInputPolicy, checkToolPolicy, isToolDisabled, redactInScope, runInCallScope, validatePolicyConfig } from '../businesscentral/policy.js';
+import { batchChangedNothing, batchItems, batchSummary, MAX_BATCH_ITEMS, type BatchOutcome } from '../batch.js';
+import { BC_BATCH_CHUNK, companyPath, sendBatch, type BatchRequest } from '../businesscentral/batches.js';
+import { guid } from '../businesscentral/items.js';
 
 const guidSchema = z
   .string()
@@ -103,6 +106,12 @@ export interface ToolDefinition<S extends z.ZodRawShape = z.ZodRawShape> {
    * per role gives it only to roles that may read everything. Default false.
    */
   broad?: boolean;
+  /**
+   * A batch tool (src/batch.ts): its input has `items` with 1 to `maxItems` rows, and its answer one outcome per row.
+   * `itemLogFields` names the fields of a row that a host may log per row before the call (ids and numbers, never
+   * free text). Published as `batch` in the gateway catalog.
+   */
+  batch?: { maxItems: number; itemLogFields: readonly string[] };
   /**
    * Read-only tools (readOnlyHint) receive a client view that refuses
    * non-GET requests, so a mis-annotated tool cannot write.
@@ -704,11 +713,191 @@ const CHANGES: ToolDefinition[] = [
   }),
 ];
 
+/** The text every batch tool's description ends with. */
+const BATCH_NOTE = `Up to ${MAX_BATCH_ITEMS} rows per call (items), all in the same company, sent through Business Central's $batch (${BC_BATCH_CHUNK} per request); each row succeeds or fails on its own. Every row is checked before anything is sent; the answer has one outcome per row: ok, failed (not carried out, with the reason) or unknown (may have been carried out: check it before repeating it). Repeat only failed rows.`;
+
+/** A batch tool: rows of one change in one company, each row one request in Business Central's $batch. */
+function batchTool<R extends z.ZodRawShape>(definition: {
+  name: string;
+  title: string;
+  does: string;
+  row: R;
+  summary: string;
+  path: string;
+  method: 'POST' | 'PATCH';
+  itemLogFields: readonly string[];
+  /** A row's request; throws for a row that cannot be made (checked before anything is sent). */
+  toRequest: (companyId: string, row: z.infer<z.ZodObject<R>>) => BatchRequest;
+  /** The field that names the record a row changes: two rows may not change the same record. */
+  key?: keyof R & string;
+}): ToolDefinition {
+  return defineTool({
+    name: `businesscentral_${definition.name}`,
+    title: definition.title,
+    description: `${definition.does} ${BATCH_NOTE}`,
+    inputShape: { companyId: companyIdSchema, items: batchItems(z.strictObject(definition.row)) },
+    annotations: CHANGE_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: definition.summary,
+    upstream: [{ access: 'write', method: 'POST', path: '/$batch' }, { access: 'write', method: definition.method, path: definition.path }],
+    batch: { maxItems: MAX_BATCH_ITEMS, itemLogFields: definition.itemLogFields },
+    handler: async (client, input) => {
+      const { companyId, items } = input as unknown as { companyId: string; items: Array<z.infer<z.ZodObject<R>>> };
+      const key = definition.key;
+      const seen = new Map<string, number>();
+      return sendBatch(
+        client,
+        items,
+        row => definition.toRequest(companyId, row),
+        (row, index) => {
+          if (!key) return undefined;
+          const value = String((row as Record<string, unknown>)[key]).toLowerCase();
+          const earlier = seen.get(value);
+          seen.set(value, earlier ?? index);
+          return earlier === undefined ? undefined : `the same ${key} as items[${earlier}]`;
+        },
+      );
+    },
+  });
+}
+
+/** Only the fields given; refused when there is nothing to change. */
+function changed(row: Record<string, unknown>, fields: readonly string[]): Record<string, unknown> {
+  const body = pick(row, fields);
+  if (Object.keys(body).length === 0) throw new Error('nothing to change');
+  return body;
+}
+
+/** Many rows of the everyday changes in one call. */
+const BATCHES: ToolDefinition[] = [
+  batchTool({
+    name: 'update_items',
+    title: 'Update items (Business Central)',
+    does: 'Change fields of many items, e.g. new unit prices for a range of items. Only the fields given change.',
+    row: { itemId: guidSchema.describe('Item id (GUID).'), ...itemShape },
+    summary: 'Updated items.',
+    path: '/companies({companyId})/items({itemId})',
+    method: 'PATCH',
+    itemLogFields: ['itemId', 'unitPrice', 'unitCost'],
+    key: 'itemId',
+    toRequest: (companyId, row) => ({
+      method: 'PATCH',
+      path: companyPath(companyId, `items(${guid(row.itemId, 'itemId')})`),
+      body: changed(row, ITEM_FIELDS),
+    }),
+  }),
+  batchTool({
+    name: 'create_items',
+    title: 'Create items (Business Central)',
+    does: 'Many new items.',
+    row: { ...itemShape, displayName: text(100, 'Description.') },
+    summary: 'Created items.',
+    path: '/companies({companyId})/items',
+    method: 'POST',
+    itemLogFields: ['unitPrice', 'unitCost'],
+    toRequest: (companyId, row) => ({ method: 'POST', path: companyPath(companyId, 'items'), body: pick(row, ITEM_FIELDS) }),
+  }),
+  batchTool({
+    name: 'create_customers',
+    title: 'Create customers (Business Central)',
+    does: 'Many new customers. No bank details.',
+    row: { ...customerShape, displayName: text(100, 'Name.') },
+    summary: 'Created customers.',
+    path: '/companies({companyId})/customers',
+    method: 'POST',
+    itemLogFields: [],
+    toRequest: (companyId, row) => ({ method: 'POST', path: companyPath(companyId, 'customers'), body: pick(row, CUSTOMER_FIELDS) }),
+  }),
+  batchTool({
+    name: 'update_customers',
+    title: 'Update customers (Business Central)',
+    does: 'Change fields of many customers. Only the fields given change. No bank details.',
+    row: { customerId: guidSchema.describe('Customer id (GUID).'), ...customerShape },
+    summary: 'Updated customers.',
+    path: '/companies({companyId})/customers({customerId})',
+    method: 'PATCH',
+    itemLogFields: ['customerId'],
+    key: 'customerId',
+    toRequest: (companyId, row) => ({
+      method: 'PATCH',
+      path: companyPath(companyId, `customers(${guid(row.customerId, 'customerId')})`),
+      body: changed(row, CUSTOMER_FIELDS),
+    }),
+  }),
+  batchTool({
+    name: 'create_vendors',
+    title: 'Create vendors (Business Central)',
+    does: 'Many new vendors. No bank accounts: those are never set through this server.',
+    row: { ...vendorShape, displayName: text(100, 'Name.') },
+    summary: 'Created vendors.',
+    path: '/companies({companyId})/vendors',
+    method: 'POST',
+    itemLogFields: [],
+    toRequest: (companyId, row) => ({ method: 'POST', path: companyPath(companyId, 'vendors'), body: pick(row, VENDOR_FIELDS) }),
+  }),
+  batchTool({
+    name: 'update_vendors',
+    title: 'Update vendors (Business Central)',
+    does: 'Change fields of many vendors. Only the fields given change. No bank accounts.',
+    row: { vendorId: guidSchema.describe('Vendor id (GUID).'), ...vendorShape },
+    summary: 'Updated vendors.',
+    path: '/companies({companyId})/vendors({vendorId})',
+    method: 'PATCH',
+    itemLogFields: ['vendorId'],
+    key: 'vendorId',
+    toRequest: (companyId, row) => ({
+      method: 'PATCH',
+      path: companyPath(companyId, `vendors(${guid(row.vendorId, 'vendorId')})`),
+      body: changed(row, VENDOR_FIELDS),
+    }),
+  }),
+  batchTool({
+    name: 'register_customer_payments',
+    title: 'Register customer payments (Business Central)',
+    does:
+      'Register many payments received from customers, each as a line in a customer payment journal, applied to an invoice when given, as register_customer_payment does for one. It records the payments in the books; they are not posted and no money moves. A person posts the journal in Business Central.',
+    row: {
+      journalId: journalIdSchema,
+      customerId: guidSchema.optional().describe('Customer id (GUID). Give this or customerNumber.'),
+      customerNumber: code(20, 'Customer number. Give this or customerId.').optional(),
+      amount: z.number().finite().positive().max(1e12).describe('The amount received, positive.'),
+      postingDate: dateSchema.describe('Posting date.'),
+      appliesToInvoiceId: guidSchema.optional().describe('Id (GUID) of the posted sales invoice the payment settles.'),
+      appliesToInvoiceNumber: text(20, 'Number of the posted sales invoice the payment settles, instead of its id.').optional(),
+      documentNumber: text(20, 'Document number.').optional(),
+      externalDocumentNumber: text(35, 'External document number, e.g. the bank reference.').optional(),
+      description: text(100, 'Line text.').optional(),
+    },
+    summary: 'Registered customer payments.',
+    path: '/companies({companyId})/customerPaymentJournals({journalId})/customerPayments',
+    method: 'POST',
+    itemLogFields: ['journalId', 'customerId', 'customerNumber', 'amount', 'postingDate', 'appliesToInvoiceId', 'appliesToInvoiceNumber'],
+    toRequest: (companyId, row) => {
+      const values = row as Record<string, unknown>;
+      return {
+        method: 'POST',
+        path: companyPath(companyId, `customerPaymentJournals(${guid(row.journalId, 'journalId')})/customerPayments`),
+        body: {
+          ...party(values, 'customer'),
+          ...pick(values, ['amount', 'postingDate', 'appliesToInvoiceId', 'appliesToInvoiceNumber', 'documentNumber', 'externalDocumentNumber', 'description']),
+        },
+      };
+    },
+  }),
+];
+
+/** The answer of a batch tool, as its handler returns it (src/batch.ts). */
+export function asBatchOutcome(tool: ToolDefinition, data: unknown): BatchOutcome | undefined {
+  if (!tool.batch || typeof data !== 'object' || data === null) return undefined;
+  const outcome = data as Partial<BatchOutcome>;
+  return Array.isArray(outcome.items) && typeof outcome.total === 'number' ? (outcome as BatchOutcome) : undefined;
+}
+
 /**
  * The tool table: the reads, then the changes. Business Central's permission sets on the app in Business Central are
  * the second fence. No tool reads an entity chosen by its input, so none is broad, and no change is destructive.
  */
-export const BC_TOOLS: ToolDefinition[] = [...BASE_READS, ...MORE_READS, ...CHANGES];
+export const BC_TOOLS: ToolDefinition[] = [...BASE_READS, ...MORE_READS, ...CHANGES, ...BATCHES];
 
 export function findTool(name: string): ToolDefinition | undefined {
   return BC_TOOLS.find(tool => tool.name === name);
@@ -804,7 +993,9 @@ export async function executeTool(
   context?: CallContext,
 ): Promise<unknown> {
   const { requestId, caller } = normaliseCallContext(context);
-  const target = auditTarget(input);
+  // A batch is audited as one call with its number of rows; the outcome per row goes in the finish record as counts.
+  const rows = tool.batch && Array.isArray(input.items) ? input.items.length : undefined;
+  const target = rows === undefined ? auditTarget(input) : { ...auditTarget(input), items: rows };
   const { redactor } = client;
 
   const policy = checkToolPolicy(tool.name, tool.annotations.readOnlyHint);
@@ -827,13 +1018,14 @@ export async function executeTool(
   try {
     const handlerClient = tool.annotations.readOnlyHint ? readOnlyClient(client, tool.name) : client;
     const result = await tool.handler(handlerClient, input as never);
+    const batch = asBatchOutcome(tool, result);
     await writeAuditEvent({
       requestId,
       tool: tool.name,
       caller,
       action: 'finish',
-      target,
-      status: 'ok',
+      target: batch ? { ...target, ok: batch.ok, failed: batch.failed, unknown: batch.unknown } : target,
+      status: batch && batchChangedNothing(batch) ? 'error' : 'ok',
       durationMs: Math.round(performance.now() - startedAt),
     }, { redactor });
     return result;
@@ -887,8 +1079,11 @@ export function compactJson(data: unknown): string {
 
 function mcpToolResult(tool: ToolDefinition, data: unknown) {
   const content: Array<{ type: 'text'; text: string }> = [{ type: 'text', text: compactJson(data) }];
+  // A batch says first what happened to its rows (src/batch.ts). It is an error only when every row certainly failed.
+  const batch = asBatchOutcome(tool, data);
+  if (batch) content.unshift({ type: 'text', text: batchSummary(batch) });
   if (tool.returnsUpstreamContent) {
     content.push({ type: 'text', text: UNTRUSTED_RESULT_NOTE });
   }
-  return { content };
+  return batch && batchChangedNothing(batch) ? { isError: true, content } : { content };
 }
