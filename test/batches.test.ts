@@ -17,7 +17,7 @@ afterEach(() => {
 });
 
 type BatchBody = { requests: Array<{ id: string; method: string; url: string; headers: Record<string, string>; body: Record<string, unknown> }> };
-type Seen = { method: string; url: string; body: BatchBody };
+type Seen = { method: string; url: string; body: BatchBody; headers: Record<string, string> };
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
@@ -30,7 +30,7 @@ function host(answer: (request: BatchBody['requests'][number]) => { status: numb
     policy: { enableWrites: true },
     fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as BatchBody;
-      seen.push({ method: init?.method ?? 'GET', url: String(input), body });
+      seen.push({ method: init?.method ?? 'GET', url: String(input), body, headers: (init?.headers ?? {}) as Record<string, string> });
       if (whole) return whole();
       const responses = body.requests
         .map(request => {
@@ -77,13 +77,14 @@ describe('update_items', () => {
     expect(result.content[0]?.text).toMatch(/^All 2 rows were carried out\./);
   });
 
-  it('sends 200 rows in two $batch requests of 100', async () => {
+  it('sends 200 rows in four $batch requests of 50, asking to continue on error', async () => {
     const { gw, seen } = host(() => ({ status: 200 }));
     const items = Array.from({ length: 200 }, (_, n) => ({ itemId: item(n), unitPrice: n }));
     const result = await gw.callTool('update_items', { companyId: COMPANY, items });
     expect(result.isError).toBeUndefined();
-    expect(seen.map(s => s.body.requests.length)).toEqual([100, 100]);
-    expect(seen[1]!.body.requests[0]!.id).toBe('100');
+    expect(seen.map(s => s.body.requests.length)).toEqual([50, 50, 50, 50]);
+    expect(seen[1]!.body.requests[0]!.id).toBe('50');
+    expect(seen.every(s => s.headers.Prefer === 'odata.continue-on-error')).toBe(true);
   });
 
   it('refuses more than 200 rows, a row without a change and two rows for the same item, before anything is sent', async () => {

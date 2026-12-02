@@ -102,7 +102,8 @@ const TRANSIENT_NETWORK_CODES = new Set([
  */
 export interface UpstreamClient {
   get<T>(path: string, query?: Record<string, QueryValue>): Promise<T>;
-  post<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T>;
+  /** POST with a JSON body. `headers` are fixed headers of ours (the `$batch` preference), never caller text. */
+  post<T>(path: string, body?: unknown, query?: Record<string, QueryValue>, headers?: Readonly<Record<string, string>>): Promise<T>;
   /** PATCH with a JSON body. `etag` goes in If-Match ('*' when absent: Business Central requires the header). */
   patch<T>(path: string, body?: unknown, etag?: string): Promise<T>;
   /** PATCH with a binary body (application/octet-stream), e.g. a document attachment's content. */
@@ -187,8 +188,8 @@ export class BusinesscentralClient implements UpstreamClient {
     return this.request<T>('GET', this.buildUrl(path, query));
   }
 
-  async post<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T> {
-    return this.request<T>('POST', this.buildUrl(path, query), body);
+  async post<T>(path: string, body?: unknown, query?: Record<string, QueryValue>, headers?: Readonly<Record<string, string>>): Promise<T> {
+    return this.request<T>('POST', this.buildUrl(path, query), body, headers ? { ...headers } : {});
   }
 
   async patch<T>(path: string, body?: unknown, etag?: string): Promise<T> {

@@ -10,7 +10,7 @@ import {
 import { assertAuditLogWritable, auditTarget, newRequestId, writeAuditEvent } from '../businesscentral/audit.js';
 import { readOnlyClient, type UpstreamClient } from '../businesscentral/client.js';
 import { formatUnknownError, redactDeep, type SecretRedactor } from '../errors.js';
-import { withheldResult } from '../fallbacks.js';
+import { withheldBatchResult, withheldResult } from '../fallbacks.js';
 import { leaksSecret } from '../key-admission.js';
 import { getEntity, listCompanies, listEntity, listNested, type Entity } from '../businesscentral/items.js';
 import {
@@ -714,7 +714,7 @@ const CHANGES: ToolDefinition[] = [
 ];
 
 /** The text every batch tool's description ends with. */
-const BATCH_NOTE = `Up to ${MAX_BATCH_ITEMS} rows per call (items), all in the same company, sent through Business Central's $batch (${BC_BATCH_CHUNK} per request); each row succeeds or fails on its own. Every row is checked before anything is sent; the answer has one outcome per row: ok, failed (not carried out, with the reason) or unknown (may have been carried out: check it before repeating it). Repeat only failed rows.`;
+const BATCH_NOTE = `Up to ${MAX_BATCH_ITEMS} rows per call (items), all in the same company, sent through Business Central's $batch (${BC_BATCH_CHUNK} per request); each row succeeds or fails on its own, and a row Business Central does not answer is unknown. Every row is checked before anything is sent; the answer has one outcome per row: ok, failed (not carried out, with the reason) or unknown (may have been carried out: check it before repeating it). Repeat only failed rows.`;
 
 /** A batch tool: rows of one change in one company, each row one request in Business Central's $batch. */
 function batchTool<R extends z.ZodRawShape>(definition: {
@@ -794,6 +794,7 @@ const BATCHES: ToolDefinition[] = [
     summary: 'Created items.',
     path: '/companies({companyId})/items',
     method: 'POST',
+    // A new record has no id before Business Central answers: only its numbers can be logged before the call.
     itemLogFields: ['unitPrice', 'unitCost'],
     toRequest: (companyId, row) => ({ method: 'POST', path: companyPath(companyId, 'items'), body: pick(row, ITEM_FIELDS) }),
   }),
@@ -805,6 +806,7 @@ const BATCHES: ToolDefinition[] = [
     summary: 'Created customers.',
     path: '/companies({companyId})/customers',
     method: 'POST',
+    // A new customer has no id before Business Central answers, and its name is free text: nothing per row to log.
     itemLogFields: [],
     toRequest: (companyId, row) => ({ method: 'POST', path: companyPath(companyId, 'customers'), body: pick(row, CUSTOMER_FIELDS) }),
   }),
@@ -832,6 +834,7 @@ const BATCHES: ToolDefinition[] = [
     summary: 'Created vendors.',
     path: '/companies({companyId})/vendors',
     method: 'POST',
+    // As for customers: no id before the answer, and the name is free text.
     itemLogFields: [],
     toRequest: (companyId, row) => ({ method: 'POST', path: companyPath(companyId, 'vendors'), body: pick(row, VENDOR_FIELDS) }),
   }),
@@ -942,14 +945,15 @@ export function registerTools(server: McpServer, client: RedactingClient): void 
           // As in the gateway: the data redacted (values and keys) before it is serialised, then the result checked
           // whole as the last step, and withheld when it still holds a piece of the key.
           const result = mcpToolResult(tool, redactDeep(redactDeep(data, client.redactor), client.redactor));
-          return leaksSecret(result, client.redactor) ? withheldResult() : result;
+          // A withheld batch never reads as if nothing happened: its rows may have been carried out.
+          return leaksSecret(result, client.redactor) ? withheld(tool) : result;
         } catch (error) {
           // Central redaction with this instance's secrets: no error text reaches the client unredacted.
           const result = {
             isError: true,
             content: [{ type: 'text' as const, text: formatUnknownError(error, client.redactor) }],
           };
-          return leaksSecret(result, client.redactor) ? withheldResult() : result;
+          return leaksSecret(result, client.redactor) ? withheld(tool) : result;
         }
       },
     );
@@ -1070,6 +1074,11 @@ export async function auditRejectedCall(
     target: { fields },
     reason: redactInScope(reason).slice(0, 200),
   });
+}
+
+/** What the MCP server sends instead of a result that held a piece of the key. */
+function withheld(tool: ToolDefinition) {
+  return tool.batch ? withheldBatchResult() : withheldResult();
 }
 
 /** Compact JSON (no pretty-printing): indentation only costs tokens. */
