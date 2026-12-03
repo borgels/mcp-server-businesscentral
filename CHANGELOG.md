@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.7.0
+
+- Changes in NAV 2013-2018 and Business Central before version 17 (#34), where
+  API v2.0 is missing, through Microsoft's standard pages published as web
+  services (OData v4): `nav_create_customer` / `nav_update_customer` (page 21),
+  `nav_create_vendor` / `nav_update_vendor` (26), `nav_create_item` /
+  `nav_update_item` (30), `nav_create_contact` / `nav_update_contact` (5050),
+  `nav_create_sales_quote`, `_order`, `_invoice`, `_credit_memo` with lines
+  (41-44), `nav_update_sales_document` and `nav_delete_sales_draft`,
+  `nav_create_purchase_invoice` and `nav_delete_purchase_invoice_draft` (51),
+  `nav_add_journal_lines` (39 or 255), and the read `nav_list_pages`.
+- A page is told by its object id, never by its service name: from the page
+  Web Services (810) when it is published (a copy under another id is
+  refused), otherwise by its key and fields in `$metadata`, and a document page
+  also by the document type of a record it shows. The Payment Journal (256) is
+  never used.
+- Each tool writes a fixed list of fields, mapped to the page's names; a field
+  the published page lacks is refused before anything is sent. No bank or
+  payment field is ever written (a last check refuses any body with one). No
+  posting, nothing moves money. Every change of an existing record carries the
+  etag just read (If-Match); only a document in status Open is deleted (an
+  order with a shipped or invoiced line is refused).
+- The company's own published web services stay reads only.
+- The client reads `$metadata` as XML and has POST, PATCH and DELETE below the
+  web services root; the read-only view refuses them.
+
 ## 0.6.0
 
 - An installation at an IT provider reached over the internet (NAV or Business

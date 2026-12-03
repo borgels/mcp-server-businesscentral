@@ -464,14 +464,22 @@ describe('the read-only client view', () => {
       patchBinary: async () => (calls.push('PATCH'), {}) as never,
       delete: async () => (calls.push('DELETE'), {}) as never,
       getWebService: async () => (calls.push('GET web service'), {}) as never,
+      getWebServiceMetadata: async () => (calls.push('GET metadata'), '') as never,
+      postWebService: async () => (calls.push('POST web service'), {}) as never,
+      patchWebService: async () => (calls.push('PATCH web service'), {}) as never,
+      deleteWebService: async () => (calls.push('DELETE web service'), {}) as never,
     };
     const view = readOnlyClient(inner, 'businesscentral_list_customers');
     await expect(view.post('/x')).rejects.toThrow(/refused/);
     await expect(view.patch('/x', {})).rejects.toThrow(/refused/);
     await expect(view.patchBinary('/x', new Uint8Array([1]))).rejects.toThrow(/refused/);
     await expect(view.delete('/x', '*')).rejects.toThrow(/refused/);
+    await expect(view.postWebService('/x', {})).rejects.toThrow(/refused/);
+    await expect(view.patchWebService('/x', {}, 'W/"1"')).rejects.toThrow(/refused/);
+    await expect(view.deleteWebService('/x', 'W/"1"')).rejects.toThrow(/refused/);
     await view.get('/x');
     await view.getWebService('/x');
-    expect(calls).toEqual(['GET', 'GET web service']);
+    await view.getWebServiceMetadata();
+    expect(calls).toEqual(['GET', 'GET web service', 'GET metadata']);
   });
 });

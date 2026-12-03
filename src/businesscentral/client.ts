@@ -120,6 +120,14 @@ export interface UpstreamClient {
   delete<T>(path: string, etag: string): Promise<T>;
   /** GET below the web services root (`…/ODataV4`) instead of the API root: the company's published web services. */
   getWebService<T>(path: string, query?: Record<string, QueryValue>): Promise<T>;
+  /** The web services root's `$metadata` (CSDL XML, which NAV answers in no other form), as text. */
+  getWebServiceMetadata(): Promise<string>;
+  /** POST below the web services root: a new record through a published standard page (src/businesscentral/nav.ts). */
+  postWebService<T>(path: string, body: unknown): Promise<T>;
+  /** PATCH below the web services root, with If-Match: the etag of the record as just read. */
+  patchWebService<T>(path: string, body: unknown, etag: string): Promise<T>;
+  /** DELETE below the web services root, with If-Match: the etag of the record as just read. */
+  deleteWebService<T>(path: string, etag: string): Promise<T>;
 }
 
 /**
@@ -134,7 +142,11 @@ export function readOnlyClient(client: UpstreamClient, toolName: string): Upstre
   return {
     get: (path, query) => client.get(path, query),
     getWebService: (path, query) => client.getWebService(path, query),
+    getWebServiceMetadata: () => client.getWebServiceMetadata(),
     post: refuse('POST'),
+    postWebService: refuse('POST'),
+    patchWebService: refuse('PATCH'),
+    deleteWebService: refuse('DELETE'),
     patch: refuse('PATCH'),
     patchBinary: refuse('PATCH'),
     delete: refuse('DELETE'),
@@ -237,6 +249,30 @@ export class BusinesscentralClient implements UpstreamClient {
     return this.request<T>('GET', this.buildUrl(path, query, this.webServiceRoot));
   }
 
+  async getWebServiceMetadata(): Promise<string> {
+    return this.request<string>('GET', this.buildUrl('/$metadata', undefined, this.checkedWebServiceRoot()), undefined, { Accept: 'application/xml' }, undefined, 'xml');
+  }
+
+  async postWebService<T>(path: string, body: unknown): Promise<T> {
+    return this.request<T>('POST', this.buildUrl(path, undefined, this.checkedWebServiceRoot()), body);
+  }
+
+  async patchWebService<T>(path: string, body: unknown, etag: string): Promise<T> {
+    return this.request<T>('PATCH', this.buildUrl(path, undefined, this.checkedWebServiceRoot()), body, { 'If-Match': recordVersion(etag) });
+  }
+
+  async deleteWebService<T>(path: string, etag: string): Promise<T> {
+    return this.request<T>('DELETE', this.buildUrl(path, undefined, this.checkedWebServiceRoot()), undefined, { 'If-Match': recordVersion(etag) });
+  }
+
+  /** The web services root, or a refusal when the base URL gives none. */
+  private checkedWebServiceRoot(): string | undefined {
+    if (this.baseUrl !== undefined && this.webServiceRoot === undefined) {
+      throw new Error('The web service tools need BC_BASE_URL to end in /api/v2.0 or /ODataV4.');
+    }
+    return this.webServiceRoot;
+  }
+
   buildUrl(path: string, query?: Record<string, QueryValue>, root: string | undefined = this.apiRoot): string {
     if (!this.baseUrl || !root) {
       throw new Error('Missing BC_BASE_URL. Set it in the MCP server environment.');
@@ -273,6 +309,7 @@ export class BusinesscentralClient implements UpstreamClient {
     body?: unknown,
     extraHeaders: Record<string, string> = {},
     bytes?: Uint8Array,
+    expect: 'json' | 'xml' = 'json',
   ): Promise<T> {
     const headers = { ...this.headers(), ...extraHeaders };
     const init: RequestInit = { method, headers };
@@ -310,6 +347,7 @@ export class BusinesscentralClient implements UpstreamClient {
         await discardBody(response);
         return null as T;
       }
+      if (expect === 'xml') return (await readXmlBody(response, this.maxResponseBytes)) as T;
       return (await readResponseBody(response, this.maxResponseBytes)) as T;
     });
   }
@@ -531,8 +569,8 @@ async function discardBody(response: Response): Promise<void> {
   }
 }
 
-/** Successful bodies are read up to maxBytes; a larger response is an error, not a truncated result. */
-async function readResponseBody(response: Response, maxBytes: number): Promise<unknown> {
+/** The body's text, read up to maxBytes; a larger response is an error, not a truncated result. */
+async function readBodyText(response: Response, maxBytes: number): Promise<string> {
   const declared = Number(response.headers.get('content-length') ?? 0);
   if (Number.isFinite(declared) && declared > maxBytes) {
     await discardBody(response);
@@ -549,11 +587,28 @@ async function readResponseBody(response: Response, maxBytes: number): Promise<u
     }
     throw new Error('The Businesscentral API response could not be read.');
   }
-  const { bytes, exceeded } = read;
-  if (exceeded) {
+  if (read.exceeded) {
     throw new Error(`Businesscentral API response exceeds the ${maxBytes} byte limit (BC_MAX_RESPONSE_BYTES).`);
   }
-  const text = new TextDecoder().decode(bytes);
+  return new TextDecoder().decode(read.bytes);
+}
+
+/**
+ * A `$metadata` document: XML, as NAV and Business Central answer it. Anything else is refused with a fixed text. The
+ * text is parsed by src/businesscentral/nav-metadata.ts and never passed on.
+ */
+async function readXmlBody(response: Response, maxBytes: number): Promise<string> {
+  const text = await readBodyText(response, maxBytes);
+  const contentType = (response.headers.get('content-type') ?? '').toLowerCase().trim();
+  if (!/^(?:application|text)\/xml\b/.test(contentType) || !text.includes('<')) {
+    throw new Error('The Business Central web services answered with something other than their metadata.');
+  }
+  return text;
+}
+
+/** Successful bodies are read up to maxBytes; a larger response is an error, not a truncated result. */
+async function readResponseBody(response: Response, maxBytes: number): Promise<unknown> {
+  const text = await readBodyText(response, maxBytes);
   if (!text.trim()) {
     throw new Error('The Business Central API answered with an empty body.');
   }
@@ -573,6 +628,14 @@ async function readResponseBody(response: Response, maxBytes: number): Promise<u
     throw new Error('The Business Central API answered with JSON of an unexpected form.');
   }
   return parsed;
+}
+
+/** An If-Match value for a change through a published page: always the etag as read, never a wildcard. */
+function recordVersion(etag: string): string {
+  if (etag.trim() === '' || etag.trim() === '*') {
+    throw new Error('Business Central gave no record version to change.');
+  }
+  return ifMatch(etag.trim());
 }
 
 /** An If-Match value: Business Central's weak etag as read, or '*'. Anything else (a line break, a control) is refused. */

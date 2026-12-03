@@ -35,6 +35,27 @@ import { batchChangedNothing, batchItems, batchSummary, MAX_BATCH_ITEMS, type Ba
 import { BC_BATCH_CHUNK, companyPath, sendBatch, type BatchRequest } from '../businesscentral/batches.js';
 import { guid } from '../businesscentral/items.js';
 import { listWebServices, readWebService, SELECT_LIST, WEB_SERVICE_NAME } from '../businesscentral/web-services.js';
+import { listPages, NAV_PAGES, pageNumbers, type NavPageKind } from '../businesscentral/nav-pages.js';
+import {
+  CONTACT_FIELDS,
+  CUSTOMER_FIELDS as NAV_CUSTOMER_FIELDS,
+  ITEM_FIELDS as NAV_ITEM_FIELDS,
+  navAddJournalLines,
+  navCreateCard,
+  navCreateDocument,
+  navDeleteDraft,
+  navUpdateCard,
+  navUpdateDocument,
+  PURCHASE_HEADER_FIELDS,
+  PURCHASE_LINE_FIELDS as NAV_PURCHASE_LINE_FIELDS,
+  SALES_HEADER_FIELDS,
+  SALES_HEADER_UPDATE_FIELDS,
+  SALES_LINE_FIELDS as NAV_SALES_LINE_FIELDS,
+  VENDOR_FIELDS as NAV_VENDOR_FIELDS,
+  type NavField,
+  type NavLineInput,
+  type NavRecordInput,
+} from '../businesscentral/nav.js';
 
 const guidSchema = z
   .string()
@@ -765,6 +786,342 @@ const CHANGES: ToolDefinition[] = [
   }),
 ];
 
+/**
+ * NAV 2013-2018 and Business Central before version 17, where API v2.0 is missing: changes through Microsoft's standard
+ * pages, published as web services (src/businesscentral/nav.ts). A page is told by its object id (page 810) or its
+ * form, never by the service name. The company's own published pages stay reads only (read_web_service).
+ */
+const NAV_NOTE =
+  'For NAV 2013-2018 and Business Central before version 17 (where the API v2.0 tools answer not found); on Business Central 17 and later use the API v2.0 tools.';
+
+/** "Needs the standard Customer Card (page 21) published as a web service." */
+function needs(kind: NavPageKind): string {
+  const page = NAV_PAGES[kind];
+  return `Needs the standard ${page.title} (${pageNumbers(page)}) published as a web service; nav_list_pages shows which are.`;
+}
+
+const navCompany = z.string().min(1).max(100).describe('Company name, exactly as list_web_services returns it.');
+const navCode = (what: string, max = 20) => z.string().trim().min(1).max(max).describe(what);
+const navNumber = (what: string) => navCode(`The ${what} number (No.), as NAV shows it.`);
+const navUpstream = (writes: ReadonlyArray<{ method: 'POST' | 'PATCH' | 'DELETE'; path: string }>, reads: readonly string[] = []): UpstreamOperation[] => [
+  { access: 'read', method: 'GET', path: '/ODataV4/$metadata' },
+  { access: 'read', method: 'GET', path: "/ODataV4/Company('{company}')/{service}" },
+  ...reads.map(path => ({ access: 'read' as const, method: 'GET' as const, path })),
+  ...writes.map(write => ({ access: 'write' as const, ...write })),
+];
+const NAV_SET = "/ODataV4/Company('{company}')/{service}";
+const NAV_RECORD = "/ODataV4/Company('{company}')/{service}({key})";
+const NAV_LINES = "/ODataV4/Company('{company}')/{service}({key})/{lines}";
+
+const navAddressShape = {
+  address: text(100, 'Address.').optional(),
+  address2: text(50, 'Address, second line.').optional(),
+  postCode: text(20, 'Post code.').optional(),
+  city: text(30, 'City.').optional(),
+  countryCode: text(10, 'Country/region code, e.g. DK.').optional(),
+  phoneNumber: text(30, 'Phone number.').optional(),
+  email: text(80, 'E-mail address.').optional(),
+  homePage: text(80, 'Home page.').optional(),
+};
+const navCustomerShape = {
+  name: text(100, 'Name.').optional(),
+  name2: text(50, 'Name, second line.').optional(),
+  searchName: text(100, 'Search name.').optional(),
+  ...navAddressShape,
+  vatRegistrationNumber: text(20, 'VAT registration number (CVR in Denmark).').optional(),
+  gln: text(13, 'GLN (EAN location number) for electronic invoices.').optional(),
+  languageCode: text(10, 'Language code.').optional(),
+  currencyCode: text(10, 'Currency code; empty for the local currency.').optional(),
+  customerPostingGroup: text(20, 'Customer posting group.').optional(),
+  genBusPostingGroup: text(20, 'Gen. business posting group.').optional(),
+  vatBusPostingGroup: text(20, 'VAT business posting group.').optional(),
+  paymentTermsCode: text(10, 'Payment terms code.').optional(),
+  creditLimit: z.number().finite().min(0).max(1e12).optional().describe('Credit limit in the local currency.'),
+  salespersonCode: text(20, 'Salesperson code.').optional(),
+  customerPriceGroup: text(10, 'Customer price group.').optional(),
+  customerDiscountGroup: text(20, 'Customer discount group.').optional(),
+  blocked: z.enum([' ', 'Ship', 'Invoice', 'All']).optional().describe("Blocked: ' ' (not blocked), Ship, Invoice or All."),
+};
+const navVendorShape = {
+  name: navCustomerShape.name,
+  name2: navCustomerShape.name2,
+  searchName: navCustomerShape.searchName,
+  ...navAddressShape,
+  vatRegistrationNumber: navCustomerShape.vatRegistrationNumber,
+  gln: navCustomerShape.gln,
+  languageCode: navCustomerShape.languageCode,
+  currencyCode: navCustomerShape.currencyCode,
+  vendorPostingGroup: text(20, 'Vendor posting group.').optional(),
+  genBusPostingGroup: navCustomerShape.genBusPostingGroup,
+  vatBusPostingGroup: navCustomerShape.vatBusPostingGroup,
+  paymentTermsCode: navCustomerShape.paymentTermsCode,
+  purchaserCode: text(20, 'Purchaser code.').optional(),
+  ourAccountNumber: text(20, 'Our customer number at the vendor.').optional(),
+  blocked: z.enum([' ', 'Payment', 'All']).optional().describe("Blocked: ' ' (not blocked), Payment or All."),
+};
+const navItemShape = {
+  description: text(100, 'Description.').optional(),
+  searchDescription: text(100, 'Search description.').optional(),
+  type: z.enum(['Inventory', 'Service', 'Non-Inventory']).optional().describe('Inventory or Service (Non-Inventory in later versions).'),
+  baseUnitOfMeasure: text(10, 'Base unit of measure, e.g. PCS or KG.').optional(),
+  itemCategoryCode: text(20, 'Item category code.').optional(),
+  unitPrice: z.number().finite().min(0).max(1e12).optional().describe('Unit price.'),
+  unitCost: z.number().finite().min(0).max(1e12).optional().describe('Unit cost.'),
+  genProdPostingGroup: text(20, 'Gen. product posting group.').optional(),
+  vatProdPostingGroup: text(20, 'VAT product posting group.').optional(),
+  inventoryPostingGroup: text(20, 'Inventory posting group.').optional(),
+  vendorNumber: text(20, 'Number of the usual vendor.').optional(),
+  vendorItemNumber: text(50, "The vendor's item number.").optional(),
+  gtin: text(14, 'GTIN (bar code).').optional(),
+  netWeight: z.number().finite().min(0).max(1e9).optional().describe('Net weight.'),
+  grossWeight: z.number().finite().min(0).max(1e9).optional().describe('Gross weight.'),
+  shelfNumber: text(10, 'Shelf number.').optional(),
+  tariffNumber: text(20, 'Tariff number.').optional(),
+  blocked: z.boolean().optional().describe('Blocked.'),
+};
+const navContactShape = {
+  name: text(100, 'Name.').optional(),
+  type: z.enum(['Company', 'Person']).optional().describe('Company or Person.'),
+  companyNumber: text(20, 'For a person: the number of the company contact.').optional(),
+  ...navAddressShape,
+  mobilePhoneNumber: text(30, 'Mobile phone number.').optional(),
+  vatRegistrationNumber: navCustomerShape.vatRegistrationNumber,
+  languageCode: navCustomerShape.languageCode,
+  salespersonCode: navCustomerShape.salespersonCode,
+};
+const navDimensionsShape = {
+  shortcutDimension1Code: text(20, 'Value of the first shortcut dimension (often department).').optional(),
+  shortcutDimension2Code: text(20, 'Value of the second shortcut dimension (often project).').optional(),
+};
+const navSalesUpdateShape = {
+  externalDocumentNumber: text(35, "The customer's own reference, e.g. their order number.").optional(),
+  yourReference: text(35, 'Your reference.').optional(),
+  documentDate: dateSchema.optional().describe('Document date.'),
+  postingDate: dateSchema.optional().describe('Posting date (not on a quote).'),
+  orderDate: dateSchema.optional().describe('Order date (quote and order).'),
+  dueDate: dateSchema.optional().describe('Due date.'),
+  requestedDeliveryDate: dateSchema.optional().describe('Requested delivery date (quote and order).'),
+  promisedDeliveryDate: dateSchema.optional().describe('Promised delivery date (order).'),
+  shipmentDate: dateSchema.optional().describe('Shipment date.'),
+  quoteValidUntilDate: dateSchema.optional().describe('Valid until (quote, NAV 2017 and later).'),
+  salespersonCode: text(20, 'Salesperson code.').optional(),
+  locationCode: text(10, 'Location code.').optional(),
+  ...navDimensionsShape,
+};
+const navSalesLine = z.strictObject({
+  type: z.enum(['Item', 'G/L Account', 'Resource', 'Comment']).optional().describe('Item (default), G/L Account, Resource or Comment.'),
+  number: text(20, 'Item, account or resource number. Not for a Comment line.').optional(),
+  description: text(100, 'Line text.').optional(),
+  quantity: z.number().finite().min(0).max(1e9).optional().describe('Quantity.'),
+  unitOfMeasureCode: text(10, "Unit of measure code; the item's sales unit when left out.").optional(),
+  unitPrice: money("Unit price excluding VAT; NAV's price when left out.").optional(),
+  lineDiscountPercent: z.number().finite().min(0).max(100).optional().describe('Line discount in percent.'),
+  locationCode: text(10, 'Location code.').optional(),
+  ...navDimensionsShape,
+});
+const navPurchaseLine = z.strictObject({
+  type: z.enum(['Item', 'G/L Account', 'Comment']).optional().describe('Item (default), G/L Account or Comment.'),
+  number: text(20, 'Item or account number. Not for a Comment line.').optional(),
+  description: text(100, 'Line text.').optional(),
+  quantity: z.number().finite().min(0).max(1e9).optional().describe('Quantity.'),
+  unitOfMeasureCode: text(10, 'Unit of measure code.').optional(),
+  directUnitCost: money('Cost per unit excluding VAT.').optional(),
+  lineDiscountPercent: z.number().finite().min(0).max(100).optional().describe('Line discount in percent.'),
+  locationCode: text(10, 'Location code.').optional(),
+  ...navDimensionsShape,
+});
+const NAV_JOURNAL_ACCOUNT_TYPES = ['G/L Account', 'Customer', 'Vendor', 'Bank Account'] as const;
+const navJournalLine = z.strictObject({
+  postingDate: dateSchema.describe('Posting date.'),
+  documentDate: dateSchema.optional().describe('Document date, e.g. the date on the receipt.'),
+  documentType: z.enum([' ', 'Payment', 'Invoice', 'Credit Memo', 'Refund']).optional().describe("Document type: ' ' (none), Payment, Invoice, Credit Memo or Refund."),
+  documentNumber: text(20, "Document number; the batch's number series when left out.").optional(),
+  externalDocumentNumber: text(35, 'External document number, e.g. the number on the receipt.').optional(),
+  accountType: z.enum(NAV_JOURNAL_ACCOUNT_TYPES).optional().describe('G/L Account (default in NAV), Customer, Vendor or Bank Account.'),
+  accountNumber: text(20, 'Account number of the account type.'),
+  description: text(100, 'Line text.').optional(),
+  genPostingType: z.enum([' ', 'Purchase', 'Sale']).optional().describe("VAT posting type: ' ', Purchase or Sale; the account's own when left out."),
+  vatProdPostingGroup: text(20, "VAT product posting group; the account's own when left out.").optional(),
+  currencyCode: text(10, 'Currency code; empty for the local currency.').optional(),
+  amount: money('Amount: positive is debit, negative is credit.'),
+  balAccountType: z.enum(NAV_JOURNAL_ACCOUNT_TYPES).optional().describe('Balancing account type.'),
+  balAccountNumber: text(20, "Balancing account number; the batch's own when left out.").optional(),
+  appliesToDocumentType: z.enum(['Invoice', 'Credit Memo', 'Payment', 'Refund']).optional().describe('Type of the open entry the line settles.'),
+  appliesToDocumentNumber: text(20, 'Number of the open entry (e.g. the posted invoice) the line settles.').optional(),
+  ...navDimensionsShape,
+});
+
+type NavSalesKind = 'sales_quote' | 'sales_order' | 'sales_invoice' | 'sales_credit_memo';
+type NavSalesDocument = 'quote' | 'order' | 'invoice' | 'credit_memo';
+const NAV_SALES_KINDS: Readonly<Record<NavSalesDocument, NavSalesKind>> = Object.freeze({
+  quote: 'sales_quote',
+  order: 'sales_order',
+  invoice: 'sales_invoice',
+  credit_memo: 'sales_credit_memo',
+});
+const navSalesKindSchema = z.enum(['quote', 'order', 'invoice', 'credit_memo']).describe('quote, order, invoice or credit_memo.');
+
+/** Create and update of one card page (customer, vendor, item, contact): `required` is the field a new card must have. */
+function navCardTools(
+  kind: 'customer' | 'vendor' | 'item' | 'contact',
+  shape: Record<string, z.ZodOptional<z.ZodType>>,
+  fields: readonly NavField[],
+  required: string,
+  extra: string,
+): ToolDefinition[] {
+  const note = extra ? `${extra} ` : '';
+  return [
+    changeTool({
+      name: `nav_create_${kind}`,
+      title: `Create ${kind} (NAV)`,
+      description: `A new ${kind} in NAV. ${note}The number comes from the number series unless number is given. ${NAV_NOTE} ${needs(kind)}`,
+      inputShape: {
+        company: navCompany,
+        number: navCode(`The new ${kind}'s number; the number series when left out.`).optional(),
+        ...shape,
+        [required]: shape[required]!.unwrap(),
+      },
+      summary: `Created ${kind}.`,
+      upstream: navUpstream([{ method: 'POST', path: NAV_SET }]),
+      handler: async (client, input) => navCreateCard(client, kind, fields, input as unknown as NavRecordInput),
+    }),
+    changeTool({
+      name: `nav_update_${kind}`,
+      title: `Update ${kind} (NAV)`,
+      description: `Change fields of a ${kind} in NAV, found by its number. Only the fields given change; the record is read first and changed with that version. ${note}${NAV_NOTE} ${needs(kind)}`,
+      inputShape: { company: navCompany, number: navNumber(kind), ...shape },
+      summary: `Updated ${kind}.`,
+      upstream: navUpstream([{ method: 'PATCH', path: NAV_RECORD }]),
+      handler: async (client, input) => navUpdateCard(client, kind, fields, input as unknown as NavRecordInput),
+    }),
+  ];
+}
+
+function navSalesCreate(document: NavSalesDocument, what: string): ToolDefinition {
+  const kind = NAV_SALES_KINDS[document];
+  const applies: z.ZodRawShape =
+    document === 'credit_memo'
+      ? {
+          appliesToDocumentType: z.enum(['Invoice']).optional().describe('Invoice, with appliesToDocumentNumber: the posted invoice the credit memo settles.'),
+          appliesToDocumentNumber: text(20, 'Number of the posted sales invoice the credit memo settles.').optional(),
+        }
+      : {};
+  return changeTool({
+    name: `nav_create_sales_${document}`,
+    title: `Create sales ${what} (NAV)`,
+    description: `A new sales ${what} in NAV with its lines, status Open. Nothing is posted, released or sent: a person does that in NAV. Every line is checked before anything is sent; if a line fails, the answer says what was created (incomplete, failure). ${NAV_NOTE} ${needs(kind)}`,
+    inputShape: {
+      company: navCompany,
+      customerNumber: navNumber('customer'),
+      currencyCode: text(10, "Currency code; the customer's when left out.").optional(),
+      ...navSalesUpdateShape,
+      ...applies,
+      lines: linesOf(navSalesLine),
+    },
+    summary: `Created sales ${what}.`,
+    upstream: navUpstream([
+      { method: 'POST', path: NAV_SET },
+      { method: 'POST', path: NAV_LINES },
+    ]),
+    handler: async (client, input) =>
+      navCreateDocument(client, kind, SALES_HEADER_FIELDS, NAV_SALES_LINE_FIELDS, input as unknown as NavRecordInput & { lines: NavLineInput[] }),
+  });
+}
+
+const NAV_READS: ToolDefinition[] = [
+  defineTool({
+    name: 'businesscentral_nav_list_pages',
+    title: 'List published standard pages (NAV)',
+    description: `Which of Microsoft's standard pages the NAV change tools use are published as web services in one company, and which are missing, by page number for the IT provider. A page is told by its object id when the page Web Services (810) is published, otherwise by its fields; never by its service name. ${NAV_NOTE}`,
+    inputShape: { company: navCompany },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Fetched the published standard pages.',
+    upstream: navUpstream([]),
+    handler: async (client, input) => listPages(client, input.company as string),
+  }),
+];
+
+/** Changes in NAV through the standard pages. Never: bank details, chart of accounts, users, setup, posting, money. */
+const NAV_CHANGES: ToolDefinition[] = [
+  ...navCardTools('customer', navCustomerShape, NAV_CUSTOMER_FIELDS, 'name', 'No bank details: those are never set through this server.'),
+  ...navCardTools('vendor', navVendorShape, NAV_VENDOR_FIELDS, 'name', 'No bank accounts, payment method or creditor number: those are never set through this server.'),
+  ...navCardTools('item', navItemShape, NAV_ITEM_FIELDS, 'description', ''),
+  ...navCardTools('contact', navContactShape, CONTACT_FIELDS, 'name', ''),
+  navSalesCreate('quote', 'quote'),
+  navSalesCreate('order', 'order'),
+  navSalesCreate('invoice', 'invoice'),
+  navSalesCreate('credit_memo', 'credit memo'),
+  changeTool({
+    name: 'nav_update_sales_document',
+    title: 'Update sales document (NAV)',
+    description: `Change header fields of a sales quote, order, invoice or credit memo in NAV that is still Open, e.g. a new delivery date. Found by its number, read first and changed with that version; a released document is refused. ${NAV_NOTE} Needs the standard page of that document (page 41, 42, 43 or 44) published as a web service.`,
+    inputShape: { company: navCompany, documentType: navSalesKindSchema, number: navNumber('document'), ...navSalesUpdateShape },
+    summary: 'Updated sales document.',
+    upstream: navUpstream([{ method: 'PATCH', path: NAV_RECORD }]),
+    handler: async (client, input) =>
+      navUpdateDocument(client, NAV_SALES_KINDS[input.documentType as NavSalesDocument], SALES_HEADER_UPDATE_FIELDS, input as unknown as NavRecordInput),
+  }),
+  changeTool({
+    name: 'nav_delete_sales_draft',
+    title: 'Delete sales draft (NAV)',
+    description: `Delete a sales quote, order, invoice or credit memo in NAV that is still Open. The status is read right before the delete, and the delete carries that read's version; a released document, and an order with a shipped or invoiced line, is refused. Posted documents cannot be reached. ${NAV_NOTE} Needs the standard page of that document (page 41, 42, 43 or 44) published as a web service.`,
+    inputShape: { company: navCompany, documentType: navSalesKindSchema, number: navNumber('document') },
+    summary: 'Deleted sales draft.',
+    upstream: navUpstream([{ method: 'DELETE', path: NAV_RECORD }], [NAV_LINES]),
+    handler: async (client, input) =>
+      navDeleteDraft(client, NAV_SALES_KINDS[input.documentType as NavSalesDocument], { company: input.company as string, number: input.number as string }),
+  }),
+  changeTool({
+    name: 'nav_create_purchase_invoice',
+    title: 'Create purchase invoice (NAV)',
+    description: `A new purchase invoice in NAV with its lines, status Open, e.g. from a vendor's invoice. Nothing is posted or paid: a person posts it in NAV. Every line is checked before anything is sent; if a line fails, the answer says what was created (incomplete, failure). ${NAV_NOTE} ${needs('purchase_invoice')}`,
+    inputShape: {
+      company: navCompany,
+      vendorNumber: navNumber('vendor'),
+      vendorInvoiceNumber: text(35, "The vendor's invoice number (NAV needs it to post).").optional(),
+      currencyCode: text(10, "Currency code; the vendor's when left out.").optional(),
+      documentDate: dateSchema.optional().describe('Invoice date.'),
+      postingDate: dateSchema.optional().describe('Posting date.'),
+      dueDate: dateSchema.optional().describe('Due date.'),
+      purchaserCode: text(20, 'Purchaser code.').optional(),
+      locationCode: text(10, 'Location code.').optional(),
+      ...navDimensionsShape,
+      lines: linesOf(navPurchaseLine),
+    },
+    summary: 'Created purchase invoice.',
+    upstream: navUpstream([
+      { method: 'POST', path: NAV_SET },
+      { method: 'POST', path: NAV_LINES },
+    ]),
+    handler: async (client, input) =>
+      navCreateDocument(client, 'purchase_invoice', PURCHASE_HEADER_FIELDS, NAV_PURCHASE_LINE_FIELDS, input as unknown as NavRecordInput & { lines: NavLineInput[] }),
+  }),
+  changeTool({
+    name: 'nav_delete_purchase_invoice_draft',
+    title: 'Delete purchase invoice draft (NAV)',
+    description: `Delete a purchase invoice in NAV that is still Open. The status is read right before the delete, and the delete carries that read's version; anything else is refused. Posted invoices cannot be reached. ${NAV_NOTE} ${needs('purchase_invoice')}`,
+    inputShape: { company: navCompany, number: navNumber('purchase invoice') },
+    summary: 'Deleted purchase invoice draft.',
+    upstream: navUpstream([{ method: 'DELETE', path: NAV_RECORD }]),
+    handler: async (client, input) => navDeleteDraft(client, 'purchase_invoice', { company: input.company as string, number: input.number as string }),
+  }),
+  changeTool({
+    name: 'nav_add_journal_lines',
+    title: 'Add journal lines (NAV)',
+    description: `Add lines to a journal batch in NAV, e.g. a receipt or a payment received, by the journal template and batch codes. The lines get numbers after the batch's last line. Nothing is posted: a person posts the journal in NAV, and no money moves. Every line is checked before anything is sent; if a line fails, the answer says what was added (incomplete, failure). ${NAV_NOTE} ${needs('journal')}`,
+    inputShape: {
+      company: navCompany,
+      template: navCode('Journal template code, as NAV shows it.', 10),
+      batch: navCode('Journal batch code, as NAV shows it.', 10),
+      lines: linesOf(navJournalLine),
+    },
+    summary: 'Added journal lines.',
+    upstream: navUpstream([{ method: 'POST', path: NAV_SET }]),
+    handler: async (client, input) => navAddJournalLines(client, input as unknown as { company: string; template: string; batch: string; lines: NavLineInput[] }),
+  }),
+];
+
 /** The text every batch tool's description ends with. */
 const BATCH_NOTE = `Up to ${MAX_BATCH_ITEMS} rows per call (items), all in the same company, sent through Business Central's $batch (${BC_BATCH_CHUNK} per request); each row succeeds or fails on its own, and a row Business Central does not answer is unknown. Every row is checked before anything is sent; the answer has one outcome per row: ok, failed (not carried out, with the reason) or unknown (may have been carried out: check it before repeating it). Repeat only failed rows.`;
 
@@ -953,7 +1310,7 @@ export function asBatchOutcome(tool: ToolDefinition, data: unknown): BatchOutcom
  * the second fence. Only read_web_service reads what its input chooses (a published web service), so it alone is broad,
  * and no change is destructive.
  */
-export const BC_TOOLS: ToolDefinition[] = [...BASE_READS, ...MORE_READS, ...WEB_SERVICE_READS, ...CHANGES, ...BATCHES];
+export const BC_TOOLS: ToolDefinition[] = [...BASE_READS, ...MORE_READS, ...WEB_SERVICE_READS, ...NAV_READS, ...CHANGES, ...BATCHES, ...NAV_CHANGES];
 
 export function findTool(name: string): ToolDefinition | undefined {
   return BC_TOOLS.find(tool => tool.name === name);

@@ -66,6 +66,7 @@ describe('the tool table', () => {
         'list_vendors',
         'list_web_services',
         'read_web_service',
+        'nav_list_pages',
       ].sort(),
     );
     expect(changes.sort()).toEqual(
@@ -96,6 +97,23 @@ describe('the tool table', () => {
         'update_customer',
         'update_item',
         'update_vendor',
+        'nav_create_customer',
+        'nav_update_customer',
+        'nav_create_vendor',
+        'nav_update_vendor',
+        'nav_create_item',
+        'nav_update_item',
+        'nav_create_contact',
+        'nav_update_contact',
+        'nav_create_sales_quote',
+        'nav_create_sales_order',
+        'nav_create_sales_invoice',
+        'nav_create_sales_credit_memo',
+        'nav_update_sales_document',
+        'nav_delete_sales_draft',
+        'nav_create_purchase_invoice',
+        'nav_delete_purchase_invoice_draft',
+        'nav_add_journal_lines',
       ].sort(),
     );
     for (const entry of businesscentralToolCatalog) {
@@ -198,7 +216,7 @@ describe('MCP server', () => {
     const { tools } = await mcpClient.listTools();
     expect(tools.map(tool => tool.name).sort()).toEqual(BC_TOOLS.map(tool => tool.name).sort());
     for (const tool of tools) {
-      const read = /^businesscentral_(list|get|read)_/.test(tool.name);
+      const read = /^businesscentral_(?:nav_)?(list|get|read)_/.test(tool.name);
       expect(tool.annotations?.readOnlyHint, tool.name).toBe(read);
       expect(tool.annotations?.destructiveHint, tool.name).toBe(false);
     }
