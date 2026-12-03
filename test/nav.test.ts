@@ -32,9 +32,10 @@ const CUSTOMER_CARD: Field[] = [
   'Name', 'Name_2', 'Search_Name', 'Address', 'Address_2', 'Post_Code', 'City', 'Country_Region_Code', 'Phone_No', 'E_Mail', 'Home_Page',
   'VAT_Registration_No', 'GLN', 'Language_Code', 'Currency_Code', 'Customer_Posting_Group', 'Gen_Bus_Posting_Group', 'VAT_Bus_Posting_Group',
   'Payment_Terms_Code', 'Payment_Method_Code', 'Preferred_Bank_Account', ['Credit_Limit_LCY', 'Edm.Decimal'], 'Salesperson_Code', 'Blocked',
+  ['Balance_LCY', 'Edm.Decimal'], ['Last_Date_Modified', 'Edm.Date'],
 ];
 const VENDOR_CARD: Field[] = ['Name', 'Address', 'City', 'Vendor_Posting_Group', 'Gen_Bus_Posting_Group', 'Payment_Method_Code', 'Creditor_No', 'Preferred_Bank_Account', 'Blocked'];
-const ITEM_CARD: Field[] = ['Description', 'Type', 'Base_Unit_of_Measure', 'Inventory_Posting_Group', ['Unit_Price', 'Edm.Decimal'], ['Unit_Cost', 'Edm.Decimal'], 'GTIN', ['Blocked', 'Edm.Boolean']];
+const ITEM_CARD: Field[] = ['Description', 'Type', 'Base_Unit_of_Measure', ['Inventory', 'Edm.Decimal'], 'Inventory_Posting_Group', ['Unit_Price', 'Edm.Decimal'], ['Unit_Cost', 'Edm.Decimal'], 'GTIN', ['Blocked', 'Edm.Boolean']];
 const CONTACT_CARD: Field[] = ['Name', 'Type', 'Company_No', 'Phone_No', 'E_Mail'];
 const SALES_HEADER: Field[] = [
   'Sell_to_Customer_No', 'Sell_to_Customer_Name', 'External_Document_No', 'Your_Reference', ['Document_Date', 'Edm.Date'], ['Posting_Date', 'Edm.Date'],
@@ -612,5 +613,143 @@ describe('the gate', () => {
     const result = await gw.callTool('nav_create_customer', { company: COMPANY, name: 'x' });
     expect(result.isError).toBe(true);
     expect(seen).toEqual([]);
+  });
+});
+
+describe('reads through the standard pages', () => {
+  it('lists customers with only the fields of the list, never the bank fields of the card', async () => {
+    const { gw, seen, writes } = installation({
+      ...META,
+      ...IDS,
+      [`GET ${DC}/Kunde`]: {
+        body: {
+          value: [{ No: '10000', Name: 'Bakkegården', City: 'Horsens', Balance_LCY: 12400, Blocked: ' ', Preferred_Bank_Account: 'leaked' }],
+          '@odata.nextLink': `${C}/Kunde?$skiptoken='10000'`,
+        },
+      },
+    });
+    const result = await gw.callTool('nav_list_customers', {
+      company: COMPANY,
+      where: [
+        { field: 'city', op: 'eq', value: 'Horsens' },
+        { field: 'balance', op: 'gt', value: 1000 },
+        { field: 'name', op: 'startswith', value: "Bakke'" },
+        { field: 'lastDateModified', op: 'ge', value: '2026-11-01' },
+      ],
+      orderBy: 'balance',
+      descending: true,
+      top: 10,
+    });
+    expect(result.isError).toBeUndefined();
+    const read = seen.find(s => s.method === 'GET' && s.url.pathname.endsWith('/Kunde'))!;
+    const select = read.url.searchParams.get('$select')!.split(',');
+    expect(select).toContain('Balance_LCY');
+    expect(select.some(field => /Bank|Payment_Method/.test(field))).toBe(false);
+    expect(read.url.searchParams.get('$filter')).toBe(
+      "City eq 'Horsens' and Balance_LCY gt 1000 and startswith(Name,'Bakke''') and Last_Date_Modified ge 2026-11-01",
+    );
+    expect(read.url.searchParams.get('$orderby')).toBe('Balance_LCY desc');
+    expect(read.url.searchParams.get('$top')).toBe('10');
+    expect(structured(result)).toMatchObject({ page: 21, records: [{ number: '10000', name: 'Bakkegården', balance: 12400, blocked: ' ' }], nextSkipToken: "'10000'" });
+    expect(JSON.stringify(structured(result))).not.toContain('leaked');
+    expect(writes()).toEqual([]);
+  });
+
+  it('refuses a field outside the list, a value of the wrong kind and a field the page lacks', async () => {
+    const { gw, seen } = installation({ ...META, ...IDS });
+    const bank = await gw.callTool('nav_list_customers', { company: COMPANY, where: [{ field: 'Preferred_Bank_Account', op: 'eq', value: 'x' }] });
+    expect(bank.isError).toBe(true);
+    const kind = await gw.callTool('nav_list_customers', { company: COMPANY, where: [{ field: 'balance', op: 'gt', value: 'lots' }] });
+    expect(texts(kind)[0]).toMatch(/^Refused: the published page has no field for balance with a value of that kind/);
+    const missing = await gw.callTool('nav_list_customers', { company: COMPANY, fields: ['balanceDue'] });
+    expect(texts(missing)[0]).toMatch(/^Refused: the published page has no field for balanceDue/);
+    expect(seen.filter(s => s.url.pathname.endsWith('/Kunde'))).toEqual([]);
+  });
+
+  it('lists items with inventory', async () => {
+    const { gw, seen } = installation({ ...META, ...IDS, [`GET ${DC}/Vare`]: { body: { value: [{ No: '1200', Description: 'Rugbrød', Inventory: 340 }] } } });
+    const result = await gw.callTool('nav_list_items', { company: COMPANY, fields: ['number', 'description', 'inventory'] });
+    expect(seen.find(s => s.url.pathname.endsWith('/Vare'))!.url.searchParams.get('$select')).toBe('No,Description,Inventory');
+    expect(structured(result)).toMatchObject({ records: [{ number: '1200', description: 'Rugbrød', inventory: 340 }] });
+  });
+
+  it('lists open sales orders and gets one with its lines', async () => {
+    const order = { '@odata.etag': ETAG, Document_Type: 'Order', No: '101005', Status: 'Open', Sell_to_Customer_No: '10000', Payment_Method_Code: 'leaked' };
+    const { gw, seen, writes } = installation({
+      ...META,
+      ...IDS,
+      [`GET ${DC}/Salgsordre`]: { body: { value: [order] } },
+      [`GET ${DC}/Salgsordre(Document_Type='Order',No='101005')/SalgsordreSalesLines`]: {
+        body: { value: [{ Line_No: 10000, Type: 'Item', No: '1200', Quantity: 20, Unit_Price: 32, Line_Amount: 640, Quantity_Shipped: 0 }] },
+      },
+    });
+    const list = await gw.callTool('nav_list_sales_documents', { company: COMPANY, documentType: 'order', where: [{ field: 'status', op: 'eq', value: 'Open' }] });
+    expect(list.isError).toBeUndefined();
+    expect(seen.find(s => s.url.pathname.endsWith('/Salgsordre'))!.url.searchParams.get('$filter')).toBe("Status eq 'Open'");
+    const one = await gw.callTool('nav_get_sales_document', { company: COMPANY, documentType: 'order', number: '101005' });
+    expect(one.isError).toBeUndefined();
+    expect(structured(one)).toMatchObject({
+      page: 42,
+      document: { number: '101005', documentType: 'Order', status: 'Open', customerNumber: '10000' },
+      lines: [{ lineNumber: 10000, type: 'Item', number: '1200', quantity: 20, lineAmount: 640, quantityShipped: 0 }],
+    });
+    const header = seen.filter(s => s.url.pathname.endsWith('/Salgsordre')).at(-1)!;
+    expect(header.url.searchParams.get('$select')!.split(',')).not.toContain('Payment_Method_Code');
+    expect(JSON.stringify(structured(one))).not.toContain('leaked');
+    expect(writes()).toEqual([]);
+  });
+
+  it('gets a purchase invoice with its lines', async () => {
+    const { gw } = installation({
+      ...META,
+      ...IDS,
+      [`GET ${DC}/Kobsfaktura`]: { body: { value: [{ Document_Type: 'Invoice', No: '107001', Status: 'Open', Buy_from_Vendor_No: '20000', Creditor_No: 'leaked' }] } },
+      [`GET ${DC}/Kobsfaktura(Document_Type='Invoice',No='107001')/KobsfakturaPurchLines`]: { body: { value: [{ Line_No: 10000, No: '7200', Direct_Unit_Cost: 4800 }] } },
+    });
+    const result = await gw.callTool('nav_get_purchase_invoice', { company: COMPANY, number: '107001' });
+    expect(structured(result)).toMatchObject({ document: { number: '107001', vendorNumber: '20000' }, lines: [{ lineNumber: 10000, directUnitCost: 4800 }] });
+    expect(JSON.stringify(structured(result))).not.toContain('leaked');
+  });
+
+  it('never has a bank or payment field in a read list', async () => {
+    const lists = await import('../src/businesscentral/nav-reads.js');
+    for (const list of [
+      lists.CUSTOMER_READ_FIELDS,
+      lists.VENDOR_READ_FIELDS,
+      lists.ITEM_READ_FIELDS,
+      lists.CONTACT_READ_FIELDS,
+      lists.SALES_DOCUMENT_READ_FIELDS,
+      lists.SALES_LINE_READ_FIELDS,
+      lists.PURCHASE_INVOICE_READ_FIELDS,
+      lists.PURCHASE_LINE_READ_FIELDS,
+    ]) {
+      expect(() => assertNoBankFields(Object.fromEntries(list.map(spec => [spec.field, 1])))).not.toThrow();
+    }
+  });
+});
+
+describe('lines on an existing document', () => {
+  it('adds lines to an open order after its last line', async () => {
+    const order = { '@odata.etag': ETAG, Document_Type: 'Order', No: '101005', Status: 'Open' };
+    const lines = `${DC}/Salgsordre(Document_Type='Order',No='101005')/SalgsordreSalesLines`;
+    const { gw, seen, writes } = installation({
+      ...META,
+      ...IDS,
+      [`GET ${DC}/Salgsordre`]: { body: { value: [order] } },
+      [`GET ${lines}`]: { body: { value: [{ Line_No: 20000 }] } },
+      [`POST ${lines}`]: s => ({ status: 201, body: s.body }),
+    });
+    const result = await gw.callTool('nav_add_sales_lines', { company: COMPANY, documentType: 'order', number: '101005', lines: [{ number: '1896-S', quantity: 12 }] });
+    expect(result.isError).toBeUndefined();
+    expect(seen.find(s => s.method === 'GET' && s.url.pathname.endsWith('SalgsordreSalesLines'))!.url.searchParams.get('$orderby')).toBe('Line_No desc');
+    expect(writes()[0]!.body).toEqual({ Line_No: 30000, Type: 'Item', No: '1896-S', Quantity: 12 });
+    expect(structured(result)).toMatchObject({ document: { number: '101005', status: 'Open' }, lines: [{ lineNumber: 30000 }] });
+  });
+
+  it('refuses lines on a released document and sends nothing', async () => {
+    const { gw, writes } = installation({ ...META, ...IDS, [`GET ${DC}/Kobsfaktura`]: { body: { value: [{ '@odata.etag': ETAG, Document_Type: 'Invoice', No: '1', Status: 'Released' }] } } });
+    const result = await gw.callTool('nav_add_purchase_lines', { company: COMPANY, number: '1', lines: [{ type: 'G/L Account', number: '7200', quantity: 1, directUnitCost: 10 }] });
+    expect(texts(result)[0]).toBe('Refused: only an open document can be changed. This document has status Released.');
+    expect(writes()).toEqual([]);
   });
 });

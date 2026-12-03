@@ -10,7 +10,18 @@
   `nav_create_sales_quote`, `_order`, `_invoice`, `_credit_memo` with lines
   (41-44), `nav_update_sales_document` and `nav_delete_sales_draft`,
   `nav_create_purchase_invoice` and `nav_delete_purchase_invoice_draft` (51),
-  `nav_add_journal_lines` (39 or 255), and the read `nav_list_pages`.
+  `nav_add_journal_lines` (39 or 255), `nav_add_sales_lines` and
+  `nav_add_purchase_lines` (lines on an existing open document), and the read
+  `nav_list_pages`.
+- Reads through the same standard pages: `nav_list_customers`,
+  `nav_list_vendors`, `nav_list_items`, `nav_list_contacts`,
+  `nav_list_sales_documents`, `nav_get_sales_document` (with lines),
+  `nav_list_purchase_invoices` and `nav_get_purchase_invoice` (with lines).
+  Each has a fixed list of fields without bank or payment fields: only those
+  are asked for (`$select`) and passed on. `where` (eq, ne, gt, ge, lt, le,
+  startswith), `fields`, `orderBy` and `descending` name fields of the list
+  only; a condition's value becomes a literal by the field's type in
+  `$metadata`. Paged with `top`, `skip` and `skipToken`.
 - A page is told by its object id, never by its service name: from the page
   Web Services (810) when it is published (a copy under another id is
   refused), otherwise by its key and fields in `$metadata`, and a document page

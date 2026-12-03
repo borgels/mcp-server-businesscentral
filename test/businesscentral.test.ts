@@ -67,6 +67,14 @@ describe('the tool table', () => {
         'list_web_services',
         'read_web_service',
         'nav_list_pages',
+        'nav_list_customers',
+        'nav_list_vendors',
+        'nav_list_items',
+        'nav_list_contacts',
+        'nav_list_sales_documents',
+        'nav_get_sales_document',
+        'nav_list_purchase_invoices',
+        'nav_get_purchase_invoice',
       ].sort(),
     );
     expect(changes.sort()).toEqual(
@@ -114,6 +122,8 @@ describe('the tool table', () => {
         'nav_create_purchase_invoice',
         'nav_delete_purchase_invoice_draft',
         'nav_add_journal_lines',
+        'nav_add_sales_lines',
+        'nav_add_purchase_lines',
       ].sort(),
     );
     for (const entry of businesscentralToolCatalog) {

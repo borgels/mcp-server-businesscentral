@@ -40,6 +40,7 @@ import {
   CONTACT_FIELDS,
   CUSTOMER_FIELDS as NAV_CUSTOMER_FIELDS,
   ITEM_FIELDS as NAV_ITEM_FIELDS,
+  navAddDocumentLines,
   navAddJournalLines,
   navCreateCard,
   navCreateDocument,
@@ -56,6 +57,20 @@ import {
   type NavLineInput,
   type NavRecordInput,
 } from '../businesscentral/nav.js';
+import {
+  CONTACT_READ_FIELDS as NAV_CONTACT_READ,
+  CUSTOMER_READ_FIELDS as NAV_CUSTOMER_READ,
+  ITEM_READ_FIELDS as NAV_ITEM_READ,
+  NAV_OPERATORS,
+  navGetDocument,
+  navList,
+  PURCHASE_INVOICE_READ_FIELDS as NAV_PURCHASE_INVOICE_READ,
+  PURCHASE_LINE_READ_FIELDS as NAV_PURCHASE_LINE_READ,
+  SALES_DOCUMENT_READ_FIELDS as NAV_SALES_DOCUMENT_READ,
+  SALES_LINE_READ_FIELDS as NAV_SALES_LINE_READ,
+  VENDOR_READ_FIELDS as NAV_VENDOR_READ,
+  type NavListInput,
+} from '../businesscentral/nav-reads.js';
 
 const guidSchema = z
   .string()
@@ -1028,6 +1043,48 @@ function navSalesCreate(document: NavSalesDocument, what: string): ToolDefinitio
   });
 }
 
+const NAV_LIST_NOTE =
+  'Only the fields of the list are read. where holds conditions on those fields (eq, ne, gt, ge, lt, le, or startswith for text; dates as YYYY-MM-DD), all of which must hold; fields picks fields to return; orderBy and descending sort; paged with top and skip, or with skipToken when an answer has nextSkipToken.';
+
+/** Fields, conditions, order and paging for a NAV list: every name from the tool's own field list. */
+function navListShape(fields: readonly NavField[]) {
+  const names = fields.map(spec => spec.input) as [string, ...string[]];
+  return {
+    fields: z.array(z.enum(names)).min(1).max(50).optional().describe('The fields to return; all of the list when left out.'),
+    where: z
+      .array(
+        z.strictObject({
+          field: z.enum(names).describe('A field of the list.'),
+          op: z.enum(NAV_OPERATORS).describe('eq, ne, gt, ge, lt, le, or startswith (text only).'),
+          value: z.union([z.string().max(100), z.number().finite(), z.boolean()]).describe('The value: text, a number, true or false, or a date as YYYY-MM-DD.'),
+        }),
+      )
+      .max(10)
+      .optional()
+      .describe('Conditions, all of which must hold.'),
+    orderBy: z.enum(names).optional().describe('The field to sort by.'),
+    descending: z.boolean().optional().describe('Sort descending.'),
+    top: listShape.top,
+    skip: listShape.skip,
+    skipToken: listShape.skipToken,
+  };
+}
+
+/** A read of one card page (customers, vendors, items, contacts) with the list's fields only. */
+function navListTool(plural: string, kind: 'customer' | 'vendor' | 'item' | 'contact', fields: readonly NavField[], what: string): ToolDefinition {
+  return defineTool({
+    name: `businesscentral_nav_list_${plural}`,
+    title: `List ${plural} (NAV)`,
+    description: `${what} ${NAV_LIST_NOTE} ${NAV_NOTE} ${needs(kind)}`,
+    inputShape: { company: navCompany, ...navListShape(fields) },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: `Fetched ${plural}.`,
+    upstream: navUpstream([]),
+    handler: async (client, input) => navList(client, kind, fields, input as unknown as NavListInput),
+  });
+}
+
 const NAV_READS: ToolDefinition[] = [
   defineTool({
     name: 'businesscentral_nav_list_pages',
@@ -1039,6 +1096,60 @@ const NAV_READS: ToolDefinition[] = [
     summary: 'Fetched the published standard pages.',
     upstream: navUpstream([]),
     handler: async (client, input) => listPages(client, input.company as string),
+  }),
+  navListTool('customers', 'customer', NAV_CUSTOMER_READ, 'Customers with number, name, address, VAT number, posting groups, credit limit, balance and balance due. No bank details.'),
+  navListTool('vendors', 'vendor', NAV_VENDOR_READ, 'Vendors with number, name, address, VAT number, posting groups, balance and balance due. No bank accounts, payment method or creditor number.'),
+  navListTool('items', 'item', NAV_ITEM_READ, 'Items with number, description, unit, prices, inventory and quantities on sales and purchase orders.'),
+  navListTool('contacts', 'contact', NAV_CONTACT_READ, 'Contacts (companies and persons) with number, name, company, address, phone and e-mail.'),
+  defineTool({
+    name: 'businesscentral_nav_list_sales_documents',
+    title: 'List sales documents (NAV)',
+    description: `Sales quotes, orders, invoices or credit memos in NAV that are not posted (documentType), with number, customer, dates, references and status. ${NAV_LIST_NOTE} ${NAV_NOTE} Needs the standard page of that document (page 41, 42, 43 or 44) published as a web service.`,
+    inputShape: { company: navCompany, documentType: navSalesKindSchema, ...navListShape(NAV_SALES_DOCUMENT_READ) },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Fetched sales documents.',
+    upstream: navUpstream([]),
+    handler: async (client, input) =>
+      navList(client, NAV_SALES_KINDS[input.documentType as NavSalesDocument], NAV_SALES_DOCUMENT_READ, input as unknown as NavListInput),
+  }),
+  defineTool({
+    name: 'businesscentral_nav_get_sales_document',
+    title: 'Get sales document (NAV)',
+    description: `One sales quote, order, invoice or credit memo in NAV that is not posted, by its number, with its lines (item, quantity, price, amount, shipped and invoiced). ${NAV_NOTE} Needs the standard page of that document (page 41, 42, 43 or 44) published as a web service.`,
+    inputShape: { company: navCompany, documentType: navSalesKindSchema, number: navNumber('document') },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Fetched sales document.',
+    upstream: navUpstream([], [NAV_LINES]),
+    handler: async (client, input) =>
+      navGetDocument(client, NAV_SALES_KINDS[input.documentType as NavSalesDocument], NAV_SALES_DOCUMENT_READ, NAV_SALES_LINE_READ, {
+        company: input.company as string,
+        number: input.number as string,
+      }),
+  }),
+  defineTool({
+    name: 'businesscentral_nav_list_purchase_invoices',
+    title: 'List purchase invoices (NAV)',
+    description: `Purchase invoices in NAV that are not posted, with number, vendor, the vendor's invoice number, dates and status. ${NAV_LIST_NOTE} ${NAV_NOTE} ${needs('purchase_invoice')}`,
+    inputShape: { company: navCompany, ...navListShape(NAV_PURCHASE_INVOICE_READ) },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Fetched purchase invoices.',
+    upstream: navUpstream([]),
+    handler: async (client, input) => navList(client, 'purchase_invoice', NAV_PURCHASE_INVOICE_READ, input as unknown as NavListInput),
+  }),
+  defineTool({
+    name: 'businesscentral_nav_get_purchase_invoice',
+    title: 'Get purchase invoice (NAV)',
+    description: `One purchase invoice in NAV that is not posted, by its number, with its lines. ${NAV_NOTE} ${needs('purchase_invoice')}`,
+    inputShape: { company: navCompany, number: navNumber('purchase invoice') },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Fetched purchase invoice.',
+    upstream: navUpstream([], [NAV_LINES]),
+    handler: async (client, input) =>
+      navGetDocument(client, 'purchase_invoice', NAV_PURCHASE_INVOICE_READ, NAV_PURCHASE_LINE_READ, { company: input.company as string, number: input.number as string }),
   }),
 ];
 
@@ -1105,6 +1216,30 @@ const NAV_CHANGES: ToolDefinition[] = [
     summary: 'Deleted purchase invoice draft.',
     upstream: navUpstream([{ method: 'DELETE', path: NAV_RECORD }]),
     handler: async (client, input) => navDeleteDraft(client, 'purchase_invoice', { company: input.company as string, number: input.number as string }),
+  }),
+  changeTool({
+    name: 'nav_add_sales_lines',
+    title: 'Add sales lines (NAV)',
+    description: `Add lines to a sales quote, order, invoice or credit memo in NAV that is still Open, found by its number. The document is read first; a released document is refused. The lines get numbers after its last line. Nothing is posted, released or sent. Every line is checked before anything is sent; if a line fails, the answer says what was added (incomplete, failure). ${NAV_NOTE} Needs the standard page of that document (page 41, 42, 43 or 44) published as a web service.`,
+    inputShape: { company: navCompany, documentType: navSalesKindSchema, number: navNumber('document'), lines: linesOf(navSalesLine) },
+    summary: 'Added sales lines.',
+    upstream: navUpstream([{ method: 'POST', path: NAV_LINES }], [NAV_LINES]),
+    handler: async (client, input) =>
+      navAddDocumentLines(client, NAV_SALES_KINDS[input.documentType as NavSalesDocument], NAV_SALES_LINE_FIELDS, input as unknown as {
+        company: string;
+        number: string;
+        lines: NavLineInput[];
+      }),
+  }),
+  changeTool({
+    name: 'nav_add_purchase_lines',
+    title: 'Add purchase invoice lines (NAV)',
+    description: `Add lines to a purchase invoice in NAV that is still Open, found by its number. The invoice is read first; a released invoice is refused. The lines get numbers after its last line. Nothing is posted or paid. Every line is checked before anything is sent; if a line fails, the answer says what was added (incomplete, failure). ${NAV_NOTE} ${needs('purchase_invoice')}`,
+    inputShape: { company: navCompany, number: navNumber('purchase invoice'), lines: linesOf(navPurchaseLine) },
+    summary: 'Added purchase invoice lines.',
+    upstream: navUpstream([{ method: 'POST', path: NAV_LINES }], [NAV_LINES]),
+    handler: async (client, input) =>
+      navAddDocumentLines(client, 'purchase_invoice', NAV_PURCHASE_LINE_FIELDS, input as unknown as { company: string; number: string; lines: NavLineInput[] }),
   }),
   changeTool({
     name: 'nav_add_journal_lines',

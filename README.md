@@ -85,6 +85,10 @@ NAV 2013-2018 and Business Central before version 17 have no API v2.0, so the en
 | `businesscentral_nav_update_sales_document` | Header fields (dates, references) of an open sales document. |
 | `businesscentral_nav_delete_sales_draft` | Delete an open sales document; an order with a shipped or invoiced line is refused. |
 | `businesscentral_nav_create_purchase_invoice` / `nav_delete_purchase_invoice_draft` | Purchase Invoice (51), with its lines. Nothing is posted or paid. |
+| `businesscentral_nav_add_sales_lines` / `nav_add_purchase_lines` | Lines on an existing sales document or purchase invoice in status Open, read right before, numbered after its last line. |
+| `businesscentral_nav_list_customers` / `_vendors` / `_items` / `_contacts` | Read the card pages above: a fixed list of fields per page (no bank or payment fields), with `where`, `fields`, `orderBy`, `descending`, `top`, `skip` and `skipToken`. |
+| `businesscentral_nav_list_sales_documents` / `nav_get_sales_document` | Read open sales documents of one type; one with its lines. |
+| `businesscentral_nav_list_purchase_invoices` / `nav_get_purchase_invoice` | Read open purchase invoices; one with its lines. |
 | `businesscentral_nav_add_journal_lines` | General Journal (39) or Cash Receipt Journal (255): lines in a batch named by template and batch code, numbered after the batch's last line. Nothing is posted. |
 
 - **Told by object id, never by name.** When the page Web Services (810) is published too, its rows give each service's object type and id, and only a service published from the right page id is used; a copy under another id (50021) is refused. Without it, a service is told by its key and fields in `$metadata`, never by having one of the payment journal's fields, and a document page also by the document type of a record it shows (so a document page that shows no document yet needs page 810). The IT provider gets one sentence naming the page to publish.

@@ -200,9 +200,9 @@ export const JOURNAL_LINE_FIELDS: readonly NavField[] = [
   ...DIMENSIONS,
 ];
 
-type Json = Record<string, unknown>;
+export type Json = Record<string, unknown>;
 
-function record(value: unknown): Json {
+export function record(value: unknown): Json {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : {};
 }
 
@@ -244,13 +244,13 @@ function keyLiteral(type: NavEntityType, key: string, value: unknown): string {
 }
 
 /** `Service(Key1='a',Key2=10000)` from the record's own key values. */
-function entityPath(company: string, service: string, type: NavEntityType, row: Json): string {
+export function entityPath(company: string, service: string, type: NavEntityType, row: Json): string {
   const keys = type.keys.map(key => `${key}=${keyLiteral(type, key, row[key])}`).join(',');
   return `/${companySegment(company)}/${service}(${keys})`;
 }
 
 /** An OData string literal for a $filter, quotes doubled. */
-function filterString(value: string): string {
+export function filterString(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
@@ -261,9 +261,13 @@ function etagOf(row: Json): string {
 }
 
 /** The one record on a page with this number (the page's own filter decides its document type), or a refusal. */
-async function readByNumber(client: UpstreamClient, company: string, page: FoundPage, number: string): Promise<Json> {
+export async function readByNumber(client: UpstreamClient, company: string, page: FoundPage, number: string, select?: readonly string[]): Promise<Json> {
   const answer = record(
-    await client.getWebService(`/${companySegment(company)}/${page.service}`, { $filter: `No eq ${filterString(number)}`, $top: 2 }),
+    await client.getWebService(`/${companySegment(company)}/${page.service}`, {
+      $filter: `No eq ${filterString(number)}`,
+      $select: select?.join(','),
+      $top: 2,
+    }),
   );
   const rows = Array.isArray(answer.value) ? (answer.value as unknown[]).map(record) : [];
   if (rows.length !== 1) throw new Error(`${REFUSED_NOT_FOUND} No ${page.definition.title.toLowerCase()} has that number.`);
@@ -271,7 +275,7 @@ async function readByNumber(client: UpstreamClient, company: string, page: Found
 }
 
 /** What a change answers: the record's number and the fields of the tool's list, in the tool's names. Never the rest. */
-function summary(row: Json, fields: readonly NavField[], extra: Json = {}): Json {
+export function summary(row: Json, fields: readonly NavField[], extra: Json = {}): Json {
   const out: Json = { number: row.No, ...extra };
   for (const spec of fields) {
     if (!Object.hasOwn(row, spec.field)) continue;
@@ -280,7 +284,7 @@ function summary(row: Json, fields: readonly NavField[], extra: Json = {}): Json
   return out;
 }
 
-function pageInfo(page: FoundPage): Json {
+export function pageInfo(page: FoundPage): Json {
   return { page: page.pageId ?? page.definition.pageIds.join(' or '), recognizedBy: page.recognizedBy };
 }
 
@@ -289,7 +293,7 @@ function statusOf(error: unknown): number | undefined {
   return error instanceof BusinesscentralHttpError ? error.status : undefined;
 }
 
-function failure(step: string, position: number | undefined, error: unknown): Json {
+export function failure(step: string, position: number | undefined, error: unknown): Json {
   const status = statusOf(error);
   return {
     step,
@@ -329,7 +333,7 @@ export async function navUpdateCard(client: UpstreamClient, kind: NavPageKind, f
 export type NavLineInput = Json;
 
 /** Sales line type as NAV names it: Comment is NAV's blank type. */
-function lineInput(line: NavLineInput): Json {
+export function lineInput(line: NavLineInput): Json {
   const type = line.type === undefined ? 'Item' : line.type === 'Comment' ? ' ' : line.type;
   return { ...line, type };
 }
@@ -389,7 +393,7 @@ export async function navUpdateDocument(client: UpstreamClient, kind: NavPageKin
 }
 
 /** NAV's document status words; anything else is a fixed word. */
-function statusWord(value: unknown): string {
+export function statusWord(value: unknown): string {
   const text = optionText(value);
   return text !== undefined && ['Open', 'Released', 'Pending Approval', 'Pending Prepayment'].includes(text) ? text : 'another status';
 }
@@ -473,4 +477,40 @@ export async function navAddJournalLines(
     }
   }
   return { ...pageInfo(page), template, batch, lines: made };
+}
+
+/**
+ * Lines added to an existing document in status Open, read right before (a released document is refused), numbered after
+ * its last line. Every line is checked against the page before anything is sent; stops at the first failed line and says
+ * what was added. Nothing is posted or released.
+ */
+export async function navAddDocumentLines(
+  client: UpstreamClient,
+  kind: NavPageKind,
+  lineFields: readonly NavField[],
+  input: { company: string; number: string; lines: NavLineInput[] },
+): Promise<unknown> {
+  const installation = await readInstallation(client, input.company);
+  const page = await requirePage(client, installation, kind);
+  const lines = page.lines!;
+  const bodies = input.lines.map(line => bodyFor(installation.metadata, lines.type, lineFields, lineInput(line), `${page.definition.title} lines`));
+  const current = await readByNumber(client, input.company, page, input.number);
+  if (optionText(current.Status) !== 'Open') {
+    throw new Error(`${REFUSED_NOT_OPEN} This document has status ${statusWord(current.Status)}.`);
+  }
+  const path = `${entityPath(input.company, page.service, page.type, current)}/${lines.property}`;
+  const last = record(await client.getWebService(path, { $orderby: 'Line_No desc', $select: 'Line_No', $top: 1 }));
+  const lastRow = Array.isArray(last.value) && last.value.length > 0 ? record(last.value[0]) : {};
+  const start = typeof lastRow.Line_No === 'number' && Number.isSafeInteger(lastRow.Line_No) ? lastRow.Line_No : 0;
+  const document = { number: current.No, documentType: optionText(current.Document_Type), status: optionText(current.Status) };
+  const made: Json[] = [];
+  for (const [index, body] of bodies.entries()) {
+    try {
+      const line = record(await client.postWebService(path, { Line_No: start + (index + 1) * 10000, ...body }));
+      made.push(summary(line, lineFields, { lineNumber: line.Line_No, lineAmount: line.Line_Amount }));
+    } catch (error) {
+      return { ...pageInfo(page), document, lines: made, incomplete: true, failure: failure('line', index + 1, error) };
+    }
+  }
+  return { ...pageInfo(page), document, lines: made };
 }
