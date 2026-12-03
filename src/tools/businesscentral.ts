@@ -1176,7 +1176,7 @@ const NAV_CHANGES: ToolDefinition[] = [
   changeTool({
     name: 'nav_delete_sales_draft',
     title: 'Delete sales draft (NAV)',
-    description: `Delete a sales quote, order, invoice or credit memo in NAV that is still Open. The status is read right before the delete, and the delete carries that read's version; a released document, and an order with a shipped or invoiced line, is refused. Posted documents cannot be reached. ${NAV_NOTE} Needs the standard page of that document (page 41, 42, 43 or 44) published as a web service.`,
+    description: `Delete a sales quote, order, invoice or credit memo in NAV that is still Open. The status is read right before the delete, and the delete carries that read's version; a released document, a document printed or sent, and an order with a shipped or invoiced line, are refused. The page must show the field No. Printed (No_Printed): without it nothing is deleted, since the document may have reached the customer. Posted documents cannot be reached. ${NAV_NOTE} Needs the standard page of that document (page 41, 42, 43 or 44) published as a web service.`,
     inputShape: { company: navCompany, documentType: navSalesKindSchema, number: navNumber('document') },
     summary: 'Deleted sales draft.',
     upstream: navUpstream([{ method: 'DELETE', path: NAV_RECORD }], [NAV_LINES]),

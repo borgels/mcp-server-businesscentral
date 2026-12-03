@@ -39,8 +39,10 @@
   template: a Payments journal, which is exported to the bank, is refused, and
   so is a template whose type cannot be read. A payment or refund on a vendor
   or bank line is refused before anything is read.
-- A document whose page shows `No_Printed` above 0 (printed or sent) is never
-  deleted.
+- A printed or sent document is never deleted. A sales document is deleted only
+  when its page shows `No_Printed` and the value is 0; without the field nothing
+  is deleted. An open purchase invoice is deleted unless its page shows
+  `No_Printed` above 0.
 - The company's own published web services stay reads only.
 - The client reads `$metadata` as XML and has POST, PATCH and DELETE below the
   web services root; the read-only view refuses them.

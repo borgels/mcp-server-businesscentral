@@ -40,7 +40,7 @@ const CONTACT_CARD: Field[] = ['Name', 'Type', 'Company_No', 'Phone_No', 'E_Mail
 const SALES_HEADER: Field[] = [
   'Sell_to_Customer_No', 'Sell_to_Customer_Name', 'External_Document_No', 'Your_Reference', ['Document_Date', 'Edm.Date'], ['Posting_Date', 'Edm.Date'],
   ['Due_Date', 'Edm.Date'], ['Requested_Delivery_Date', 'Edm.Date'], ['Shipment_Date', 'Edm.Date'], 'Currency_Code', 'Salesperson_Code', 'Status',
-  'Payment_Method_Code',
+  'Payment_Method_Code', ['No_Printed', 'Edm.Int32'],
 ];
 const SALES_LINE: Field[] = [
   'Type', 'No', 'Description', ['Quantity', 'Edm.Decimal'], 'Unit_of_Measure_Code', ['Unit_Price', 'Edm.Decimal'], ['Line_Discount_Percent', 'Edm.Decimal'],
@@ -452,7 +452,7 @@ describe('sales and purchase documents', () => {
 });
 
 describe('deleting a draft', () => {
-  const invoice = { '@odata.etag': ETAG, Document_Type: 'Invoice', No: '103002', Status: 'Open' };
+  const invoice = { '@odata.etag': ETAG, Document_Type: 'Invoice', No: '103002', Status: 'Open', No_Printed: 0 };
 
   it('deletes an open sales invoice with the etag just read', async () => {
     const { gw, writes } = installation({
@@ -475,7 +475,7 @@ describe('deleting a draft', () => {
   });
 
   it('refuses an open order with a shipped line', async () => {
-    const order = { '@odata.etag': ETAG, Document_Type: 'Order', No: '101006', Status: 'Open' };
+    const order = { '@odata.etag': ETAG, Document_Type: 'Order', No: '101006', Status: 'Open', No_Printed: 0 };
     const { gw, writes } = installation({
       ...META,
       ...IDS,
@@ -490,7 +490,7 @@ describe('deleting a draft', () => {
   });
 
   it('deletes an open order with nothing shipped or invoiced', async () => {
-    const order = { '@odata.etag': ETAG, Document_Type: 'Order', No: '101007', Status: 'Open' };
+    const order = { '@odata.etag': ETAG, Document_Type: 'Order', No: '101007', Status: 'Open', No_Printed: 0 };
     const { gw, writes } = installation({
       ...META,
       ...IDS,
@@ -819,27 +819,60 @@ describe('journal templates and payments (review of #35)', () => {
 });
 
 describe('a printed or sent document is never deleted (review of #35)', () => {
-  it('refuses a quote with No_Printed above 0 when the page shows it, and deletes one that was never printed', async () => {
-    const xml = metadata().replace('<Property Name="Status" Type="Edm.String" />', '<Property Name="Status" Type="Edm.String" /><Property Name="No_Printed" Type="Edm.Int32" />');
-    const quote = { '@odata.etag': ETAG, Document_Type: 'Quote', No: '1001', Status: 'Open' };
-    const printed = installation({ [`GET ${ODATA}/$metadata`]: { xml }, ...IDS, [`GET ${DC}/Tilbud`]: { body: { value: [{ ...quote, No_Printed: 1 }] } } });
-    const refused = await printed.gw.callTool('nav_delete_sales_draft', { company: COMPANY, documentType: 'quote', number: '1001' });
-    expect(texts(refused)[0]).toBe('Refused: only a draft can be deleted. This document has been printed or sent.');
-    expect(printed.writes()).toEqual([]);
+  const PRINTED = '<Property Name="No_Printed" Type="Edm.Int32" />';
+  const quote = { '@odata.etag': ETAG, Document_Type: 'Quote', No: '1001', Status: 'Open' };
 
-    const fresh = installation({
-      [`GET ${ODATA}/$metadata`]: { xml },
+  it('refuses a sales document when the page does not show No_Printed, and sends nothing', async () => {
+    const xml = metadata().replaceAll(PRINTED, '');
+    const { gw, writes } = installation({ [`GET ${ODATA}/$metadata`]: { xml }, ...IDS, [`GET ${DC}/Tilbud`]: { body: { value: [quote] } } });
+    const result = await gw.callTool('nav_delete_sales_draft', { company: COMPANY, documentType: 'quote', number: '1001' });
+    expect(texts(result)[0]).toBe(
+      'Refused: the published page does not show whether the document was printed or sent. Delete it in NAV, or the IT provider can add the field No. Printed to the published page.',
+    );
+    expect(writes()).toEqual([]);
+  });
+
+  it('refuses a sales document when the page shows No_Printed but the record has no value', async () => {
+    const { gw, writes } = installation({ [`GET ${ODATA}/$metadata`]: { xml: metadata() }, ...IDS, [`GET ${DC}/Tilbud`]: { body: { value: [quote] } } });
+    const result = await gw.callTool('nav_delete_sales_draft', { company: COMPANY, documentType: 'quote', number: '1001' });
+    expect(texts(result)[0]).toMatch(/^Refused: the published page does not show whether the document was printed or sent\./);
+    expect(writes()).toEqual([]);
+  });
+
+  it('deletes a sales document with No_Printed 0', async () => {
+    const { gw, writes } = installation({
+      [`GET ${ODATA}/$metadata`]: { xml: metadata() },
       ...IDS,
       [`GET ${DC}/Tilbud`]: { body: { value: [{ ...quote, No_Printed: 0 }] } },
       [`DELETE ${DC}/Tilbud(Document_Type='Quote',No='1001')`]: { status: 204 },
     });
-    const deleted = await fresh.gw.callTool('nav_delete_sales_draft', { company: COMPANY, documentType: 'quote', number: '1001' });
-    expect(deleted.isError).toBeUndefined();
-    expect(fresh.writes().map(s => s.method)).toEqual(['DELETE']);
+    const result = await gw.callTool('nav_delete_sales_draft', { company: COMPANY, documentType: 'quote', number: '1001' });
+    expect(result.isError).toBeUndefined();
+    expect(writes().map(seen => seen.method)).toEqual(['DELETE']);
   });
 
-  it('refuses a printed purchase invoice too', async () => {
-    const xml = metadata().replace(/(<EntityType Name="Kobsfaktura">.*?)<Property Name="Status" Type="Edm.String" \/>/, '$1<Property Name="Status" Type="Edm.String" /><Property Name="No_Printed" Type="Edm.Int32" />');
+  it('refuses a sales document with No_Printed above 0', async () => {
+    const { gw, writes } = installation({ [`GET ${ODATA}/$metadata`]: { xml: metadata() }, ...IDS, [`GET ${DC}/Tilbud`]: { body: { value: [{ ...quote, No_Printed: 1 }] } } });
+    const result = await gw.callTool('nav_delete_sales_draft', { company: COMPANY, documentType: 'quote', number: '1001' });
+    expect(texts(result)[0]).toBe('Refused: only a draft can be deleted. This document has been printed or sent.');
+    expect(writes()).toEqual([]);
+  });
+
+  it('still deletes an open purchase invoice when the page does not show No_Printed', async () => {
+    const xml = metadata().replaceAll(PRINTED, '');
+    const { gw, writes } = installation({
+      [`GET ${ODATA}/$metadata`]: { xml },
+      ...IDS,
+      [`GET ${DC}/Kobsfaktura`]: { body: { value: [{ '@odata.etag': ETAG, Document_Type: 'Invoice', No: '107001', Status: 'Open' }] } },
+      [`DELETE ${DC}/Kobsfaktura(Document_Type='Invoice',No='107001')`]: { status: 204 },
+    });
+    const result = await gw.callTool('nav_delete_purchase_invoice_draft', { company: COMPANY, number: '107001' });
+    expect(result.isError).toBeUndefined();
+    expect(writes().map(seen => seen.method)).toEqual(['DELETE']);
+  });
+
+  it('refuses a printed purchase invoice', async () => {
+    const xml = metadata().replace(/(<EntityType Name="Kobsfaktura">.*?)<Property Name="Status" Type="Edm.String" \/>/, `$1<Property Name="Status" Type="Edm.String" />${PRINTED}`);
     const { gw, writes } = installation({
       [`GET ${ODATA}/$metadata`]: { xml },
       ...IDS,

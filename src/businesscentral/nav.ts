@@ -22,6 +22,8 @@ export const REFUSED_FIELD_MISSING = 'Refused: the published page has no field f
 export const REFUSED_NOT_OPEN = 'Refused: only an open document can be changed.';
 export const REFUSED_NOT_FOUND = 'Refused: there is no such record on the page.';
 export const REFUSED_FORBIDDEN_FIELD = 'Refused: bank and payment details are never written.';
+/** A sales document whose page does not show whether it was printed or sent: it may have reached the customer. */
+export const REFUSED_NOT_SHOWN_PRINTED = 'Refused: the published page does not show whether the document was printed or sent.';
 export const REFUSED_JOURNAL_TYPE = 'Refused: only a general or cash receipts journal can get lines.';
 export const REFUSED_PAYMENT_LINE = 'Refused: a payment or refund on a vendor or bank line is never written.';
 
@@ -400,13 +402,18 @@ export function statusWord(value: unknown): string {
   return text !== undefined && ['Open', 'Released', 'Pending Approval', 'Pending Prepayment'].includes(text) ? text : 'another status';
 }
 
+function isZero(value: unknown): boolean {
+  return value === 0 || value === '0';
+}
+
 function positive(value: unknown): boolean {
   return typeof value === 'number' ? value > 0 : typeof value === 'string' && Number(value) > 0;
 }
 
 /**
- * Delete a document only when NAV says it is open: status Open, read right before the delete, and for an order no line
- * shipped or invoiced. The delete carries that read's etag, so a document that changed in between is not deleted.
+ * Delete a document only when NAV says it is open: status Open, read right before the delete; a sales document only when
+ * its page shows No_Printed as 0 (never printed or sent), and an order only with no line shipped or invoiced. The delete
+ * carries that read's etag, so a document that changed in between is not deleted.
  * Posted documents are on other pages and cannot be reached here at all.
  */
 export async function navDeleteDraft(client: UpstreamClient, kind: NavPageKind, input: { company: string; number: string }): Promise<unknown> {
@@ -416,10 +423,16 @@ export async function navDeleteDraft(client: UpstreamClient, kind: NavPageKind, 
   if (optionText(current.Status) !== 'Open') {
     throw new Error(`${REFUSED_NOT_DRAFT} This document has status ${statusWord(current.Status)}.`);
   }
-  // A document printed or sent (to the customer, or a quote by e-mail) has had effect outside NAV: never deleted. The
-  // standard pages do not show the field; when a published page does, it decides.
-  if (page.type.properties.has('No_Printed') && positive(current.No_Printed)) {
+  // A document printed or sent (to the customer, or a quote by e-mail) has had effect outside NAV: never deleted. A sales
+  // document goes out to the customer, so it is deleted only when its page shows No_Printed and it is 0; Microsoft's
+  // standard pages 41-44 do not show the field, so without it the delete is refused (fail closed). A purchase invoice is
+  // never sent out: it is refused only when the page shows the field above 0.
+  const shown = page.type.properties.has('No_Printed');
+  if (shown && positive(current.No_Printed)) {
     throw new Error(`${REFUSED_NOT_DRAFT} This document has been printed or sent.`);
+  }
+  if (kind !== 'purchase_invoice' && (!shown || !isZero(current.No_Printed))) {
+    throw new Error(`${REFUSED_NOT_SHOWN_PRINTED} Delete it in NAV, or the IT provider can add the field No. Printed to the published page.`);
   }
   const path = entityPath(input.company, page.service, page.type, current);
   if (kind === 'sales_order') {
