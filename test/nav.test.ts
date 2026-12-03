@@ -806,7 +806,7 @@ describe('journal templates and payments (review of #35)', () => {
 
   it('refuses a payment or refund on a vendor or bank line before anything is read or sent', async () => {
     const { gw, seen } = installation({ ...META, ...IDS });
-    for (const extra of [
+    for (const extra of <Array<Record<string, string>>>[
       { documentType: 'Payment', accountType: 'Vendor', accountNumber: '20000' },
       { documentType: 'Refund', accountType: 'Bank Account', accountNumber: 'BANK1' },
       { documentType: 'Payment', accountType: 'G/L Account', balAccountType: 'Vendor', balAccountNumber: '20000' },
