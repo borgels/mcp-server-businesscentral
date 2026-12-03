@@ -9,7 +9,7 @@ import { stubFetch, texts } from './helpers.js';
 const HOSTED_API = 'https://nav.fjord-it.example:7048/BC/api/v2.0';
 const HOSTED_ODATA = 'https://nav.fjord-it.example:7048/BC/ODataV4';
 const KEY = 'kkkk-hhhh-ssss-uuuu-2';
-const USER = 'FJORD\\duks';
+const USER = 'FIRMA\\duks';
 
 function hostedGateway(routes: Parameters<typeof stubFetch>[0], baseUrl = HOSTED_ODATA) {
   const fetchImpl = stubFetch(routes);

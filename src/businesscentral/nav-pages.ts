@@ -14,7 +14,8 @@ import { companySegment, WEB_SERVICE_NAME } from './web-services.js';
  *
  * The ids are those of Microsoft's base application, the same in NAV 2013-2018 and Business Central (W1 and the Danish
  * version): Customer Card 21, Vendor Card 26, Item Card 30, Contact Card 5050, Sales Quote 41, Sales Order 42, Sales
- * Invoice 43, Sales Credit Memo 44, Purchase Invoice 51, General Journal 39, Cash Receipt Journal 255. The field names
+ * Invoice 43, Sales Credit Memo 44, Purchase Invoice 51, General Journal 39, Cash Receipt Journal 255, General Journal
+ * Templates 101 (read only, for a template's type). The field names
  * are the pages' control names as OData names them ("Sell-to Customer No." becomes Sell_to_Customer_No).
  */
 
@@ -28,7 +29,8 @@ export type NavPageKind =
   | 'sales_invoice'
   | 'sales_credit_memo'
   | 'purchase_invoice'
-  | 'journal';
+  | 'journal'
+  | 'journal_template';
 
 export interface NavPageDefinition {
   readonly kind: NavPageKind;
@@ -67,6 +69,14 @@ export const NAV_PAGES: Readonly<Record<NavPageKind, NavPageDefinition>> = Objec
     required: ['Buy_from_Vendor_No', 'Vendor_Invoice_No', 'Status'],
     documentType: 'Invoice',
     lines: { keys: ['Document_Type', 'Document_No', 'Line_No'], required: ['Type', 'No', 'Quantity', 'Direct_Unit_Cost'] },
+  },
+  // Read only: the journal template's type, before lines are added (a Payments template is never written to).
+  journal_template: {
+    kind: 'journal_template',
+    pageIds: [101],
+    title: 'General Journal Templates',
+    keys: ['Name'],
+    required: ['Name', 'Type', 'Recurring'],
   },
   journal: {
     kind: 'journal',

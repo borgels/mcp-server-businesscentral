@@ -1244,7 +1244,7 @@ const NAV_CHANGES: ToolDefinition[] = [
   changeTool({
     name: 'nav_add_journal_lines',
     title: 'Add journal lines (NAV)',
-    description: `Add lines to a journal batch in NAV, e.g. a receipt or a payment received, by the journal template and batch codes. The lines get numbers after the batch's last line. Nothing is posted: a person posts the journal in NAV, and no money moves. Every line is checked before anything is sent; if a line fails, the answer says what was added (incomplete, failure). ${NAV_NOTE} ${needs('journal')}`,
+    description: `Add lines to a journal batch in NAV, e.g. a receipt or a payment received, by the journal template and batch codes. Only a template of type General or Cash Receipts, read first through the General Journal Templates (page 101): a Payments journal is refused, and so is a payment or refund on a vendor or bank line. The lines get numbers after the batch's last line. Nothing is posted: a person posts the journal in NAV, and no money moves. Every line is checked before anything is sent; if a line fails, the answer says what was added (incomplete, failure). ${NAV_NOTE} ${needs('journal')} Also needs the General Journal Templates (page 101) published.`,
     inputShape: {
       company: navCompany,
       template: navCode('Journal template code, as NAV shows it.', 10),
@@ -1253,6 +1253,7 @@ const NAV_CHANGES: ToolDefinition[] = [
     },
     summary: 'Added journal lines.',
     upstream: navUpstream([{ method: 'POST', path: NAV_SET }]),
+    // The template's type is read through page 101 (another {service}) before anything is written.
     handler: async (client, input) => navAddJournalLines(client, input as unknown as { company: string; template: string; batch: string; lines: NavLineInput[] }),
   }),
 ];

@@ -33,6 +33,14 @@
   posting, nothing moves money. Every change of an existing record carries the
   etag just read (If-Match); only a document in status Open is deleted (an
   order with a shipped or invoiced line is refused).
+- `nav_add_journal_lines` reads the template's type through the General
+  Journal Templates (101, told by object id like the other pages) before
+  anything is written, and adds lines only to a General or Cash Receipts
+  template: a Payments journal, which is exported to the bank, is refused, and
+  so is a template whose type cannot be read. A payment or refund on a vendor
+  or bank line is refused before anything is read.
+- A document whose page shows `No_Printed` above 0 (printed or sent) is never
+  deleted.
 - The company's own published web services stay reads only.
 - The client reads `$metadata` as XML and has POST, PATCH and DELETE below the
   web services root; the read-only view refuses them.

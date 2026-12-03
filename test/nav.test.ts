@@ -10,7 +10,7 @@ import { texts } from './helpers.js';
 
 const ODATA = 'https://nav.fjord-it.example:7048/DynamicsNAV90/ODataV4';
 const KEY = 'kkkk-hhhh-ssss-uuuu-3';
-const USER = 'FJORD\\duks';
+const USER = 'FIRMA\\duks';
 const COMPANY = 'Fjord Fødevarer';
 const C = `${ODATA}/Company('Fjord%20F%C3%B8devarer')`;
 
@@ -84,6 +84,7 @@ const SERVICES: Record<string, { page: number; types: string[] }> = {
   },
   Finanskladde: { page: 39, types: [entityType('Finanskladde', JOURNAL_KEYS, JOURNAL)] },
   Betalingskladde: { page: 256, types: [entityType('Betalingskladde', JOURNAL_KEYS, PAYMENT_JOURNAL)] },
+  Kladdetyper: { page: 101, types: [entityType('Kladdetyper', ['Name'], ['Name', 'Description', 'Type', ['Recurring', 'Edm.Boolean'], 'Bal_Account_No'])] },
   Webtjenester: { page: 810, types: [entityType('Webtjenester', ['Object_Type', 'Service_Name'], WEB_SERVICES)] },
 };
 
@@ -523,6 +524,7 @@ describe('journal lines', () => {
       ...META,
       ...IDS,
       [`GET ${DC}/Finanskladde`]: { body: { value: [{ Line_No: 20000 }] } },
+      [`GET ${DC}/Kladdetyper`]: { body: { value: [{ Name: 'GENERELT', Type: 'General', Recurring: false }] } },
       [`POST ${DC}/Finanskladde`]: s => ({ status: 201, body: s.body }),
     });
     const result = await gw.callTool('nav_add_journal_lines', {
@@ -557,7 +559,8 @@ describe('journal lines', () => {
       '<EnumType Name="Gen_Journal_Account_Type"><Member Name="G_x002F_L_x0020_Account" Value="0" /><Member Name="Customer" Value="1" /><Member Name="Vendor" Value="2" /><Member Name="Bank_x0020_Account" Value="3" /></EnumType>';
     const xml = metadata(['Finanskladde']).replace(/(<EntityType Name="Finanskladde">.*?)Name="Account_Type" Type="Edm.String"/, '$1Name="Account_Type" Type="NAV.Gen_Journal_Account_Type"');
     const { gw, writes } = installation({
-      [`GET ${ODATA}/$metadata`]: { xml: xml.replace('<EntityType', `${enums}<EntityType`) },
+      [`GET ${ODATA}/$metadata`]: { xml: xml.replace('<EntityType', `${enums}<EntityType`).replace('<EntitySet Name="Finanskladde"', '<EntitySet Name="Kladdetyper" EntityType="NAV.Kladdetyper" /><EntitySet Name="Finanskladde"').replace('</Schema>', `${SERVICES.Kladdetyper!.types[0]}</Schema>`) },
+      [`GET ${DC}/Kladdetyper`]: { body: { value: [{ Name: 'GENERELT', Type: 'General', Recurring: false }] } },
       [`GET ${DC}/Finanskladde`]: { body: { value: [] } },
       [`POST ${DC}/Finanskladde`]: s => ({ status: 201, body: s.body }),
     });
@@ -750,6 +753,100 @@ describe('lines on an existing document', () => {
     const { gw, writes } = installation({ ...META, ...IDS, [`GET ${DC}/Kobsfaktura`]: { body: { value: [{ '@odata.etag': ETAG, Document_Type: 'Invoice', No: '1', Status: 'Released' }] } } });
     const result = await gw.callTool('nav_add_purchase_lines', { company: COMPANY, number: '1', lines: [{ type: 'G/L Account', number: '7200', quantity: 1, directUnitCost: 10 }] });
     expect(texts(result)[0]).toBe('Refused: only an open document can be changed. This document has status Released.');
+    expect(writes()).toEqual([]);
+  });
+});
+
+describe('journal templates and payments (review of #35)', () => {
+  const line = { postingDate: '2026-12-01', accountNumber: '3410', amount: 100 };
+
+  it('refuses a Payments template, read through page 101 by object id, and writes nothing', async () => {
+    const { gw, seen, writes } = installation({
+      ...META,
+      ...IDS,
+      [`GET ${DC}/Kladdetyper`]: { body: { value: [{ Name: 'BETALING', Type: 'Payments', Recurring: false }] } },
+      [`GET ${DC}/Finanskladde`]: { body: { value: [] } },
+    });
+    const result = await gw.callTool('nav_add_journal_lines', { company: COMPANY, template: 'betaling', batch: 'standard', lines: [line] });
+    expect(texts(result)[0]).toBe('Refused: only a general or cash receipts journal can get lines. This template has type Payments.');
+    const read = seen.find(s => s.url.pathname.endsWith('/Kladdetyper'))!;
+    expect(read.url.searchParams.get('$filter')).toBe("Name eq 'BETALING'");
+    expect(writes()).toEqual([]);
+  });
+
+  it('takes a Cash Receipts template', async () => {
+    const { gw, writes } = installation({
+      ...META,
+      ...IDS,
+      [`GET ${DC}/Kladdetyper`]: { body: { value: [{ Name: 'INDBETAL', Type: 'Cash Receipts', Recurring: false }] } },
+      [`GET ${DC}/Finanskladde`]: { body: { value: [] } },
+      [`POST ${DC}/Finanskladde`]: s => ({ status: 201, body: s.body }),
+    });
+    const result = await gw.callTool('nav_add_journal_lines', {
+      company: COMPANY,
+      template: 'INDBETAL',
+      batch: 'STANDARD',
+      lines: [{ ...line, documentType: 'Payment', accountType: 'Customer', accountNumber: '10000', amount: -1250, balAccountType: 'Bank Account', balAccountNumber: 'BANK1' }],
+    });
+    expect(result.isError).toBeUndefined();
+    expect(writes()).toHaveLength(1);
+  });
+
+  it('refuses when the template\'s type cannot be read: page 101 is not published, or the template is unknown', async () => {
+    const without = installation({ ...META, [`GET ${DC}/Webtjenester`]: { body: { value: webServiceRows(Object.keys(SERVICES).filter(s => s !== 'Kladdetyper')) } } });
+    const refused = await without.gw.callTool('nav_add_journal_lines', { company: COMPANY, template: 'GENERELT', batch: 'STANDARD', lines: [line] });
+    expect(texts(refused)[0]).toMatch(/^Refused: the page is not published\. The IT provider must publish the standard General Journal Templates \(page 101\)/);
+    expect(without.writes()).toEqual([]);
+
+    const unknown = installation({ ...META, ...IDS, [`GET ${DC}/Kladdetyper`]: { body: { value: [] } } });
+    const none = await unknown.gw.callTool('nav_add_journal_lines', { company: COMPANY, template: 'NOPE', batch: 'STANDARD', lines: [line] });
+    expect(texts(none)[0]).toMatch(/^Refused: there is no such record on the page\./);
+    expect(unknown.writes()).toEqual([]);
+  });
+
+  it('refuses a payment or refund on a vendor or bank line before anything is read or sent', async () => {
+    const { gw, seen } = installation({ ...META, ...IDS });
+    for (const extra of [
+      { documentType: 'Payment', accountType: 'Vendor', accountNumber: '20000' },
+      { documentType: 'Refund', accountType: 'Bank Account', accountNumber: 'BANK1' },
+      { documentType: 'Payment', accountType: 'G/L Account', balAccountType: 'Vendor', balAccountNumber: '20000' },
+    ]) {
+      const result = await gw.callTool('nav_add_journal_lines', { company: COMPANY, template: 'GENERELT', batch: 'STANDARD', lines: [{ ...line, ...extra }] });
+      expect(texts(result)[0]).toBe('Refused: a payment or refund on a vendor or bank line is never written.');
+    }
+    expect(seen).toEqual([]);
+  });
+});
+
+describe('a printed or sent document is never deleted (review of #35)', () => {
+  it('refuses a quote with No_Printed above 0 when the page shows it, and deletes one that was never printed', async () => {
+    const xml = metadata().replace('<Property Name="Status" Type="Edm.String" />', '<Property Name="Status" Type="Edm.String" /><Property Name="No_Printed" Type="Edm.Int32" />');
+    const quote = { '@odata.etag': ETAG, Document_Type: 'Quote', No: '1001', Status: 'Open' };
+    const printed = installation({ [`GET ${ODATA}/$metadata`]: { xml }, ...IDS, [`GET ${DC}/Tilbud`]: { body: { value: [{ ...quote, No_Printed: 1 }] } } });
+    const refused = await printed.gw.callTool('nav_delete_sales_draft', { company: COMPANY, documentType: 'quote', number: '1001' });
+    expect(texts(refused)[0]).toBe('Refused: only a draft can be deleted. This document has been printed or sent.');
+    expect(printed.writes()).toEqual([]);
+
+    const fresh = installation({
+      [`GET ${ODATA}/$metadata`]: { xml },
+      ...IDS,
+      [`GET ${DC}/Tilbud`]: { body: { value: [{ ...quote, No_Printed: 0 }] } },
+      [`DELETE ${DC}/Tilbud(Document_Type='Quote',No='1001')`]: { status: 204 },
+    });
+    const deleted = await fresh.gw.callTool('nav_delete_sales_draft', { company: COMPANY, documentType: 'quote', number: '1001' });
+    expect(deleted.isError).toBeUndefined();
+    expect(fresh.writes().map(s => s.method)).toEqual(['DELETE']);
+  });
+
+  it('refuses a printed purchase invoice too', async () => {
+    const xml = metadata().replace(/(<EntityType Name="Kobsfaktura">.*?)<Property Name="Status" Type="Edm.String" \/>/, '$1<Property Name="Status" Type="Edm.String" /><Property Name="No_Printed" Type="Edm.Int32" />');
+    const { gw, writes } = installation({
+      [`GET ${ODATA}/$metadata`]: { xml },
+      ...IDS,
+      [`GET ${DC}/Kobsfaktura`]: { body: { value: [{ '@odata.etag': ETAG, Document_Type: 'Invoice', No: '107001', Status: 'Open', No_Printed: 2 }] } },
+    });
+    const result = await gw.callTool('nav_delete_purchase_invoice_draft', { company: COMPANY, number: '107001' });
+    expect(texts(result)[0]).toBe('Refused: only a draft can be deleted. This document has been printed or sent.');
     expect(writes()).toEqual([]);
   });
 });

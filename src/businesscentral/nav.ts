@@ -22,6 +22,8 @@ export const REFUSED_FIELD_MISSING = 'Refused: the published page has no field f
 export const REFUSED_NOT_OPEN = 'Refused: only an open document can be changed.';
 export const REFUSED_NOT_FOUND = 'Refused: there is no such record on the page.';
 export const REFUSED_FORBIDDEN_FIELD = 'Refused: bank and payment details are never written.';
+export const REFUSED_JOURNAL_TYPE = 'Refused: only a general or cash receipts journal can get lines.';
+export const REFUSED_PAYMENT_LINE = 'Refused: a payment or refund on a vendor or bank line is never written.';
 
 /** Field names that are never written through any page, whatever a field list says. */
 const FORBIDDEN_FIELD = /bank|iban|swift|giro|creditor|payment_method|payment_reference|recipient|pay_to|direct_debit|mandate|fik|password|user_id|permission/i;
@@ -414,6 +416,11 @@ export async function navDeleteDraft(client: UpstreamClient, kind: NavPageKind, 
   if (optionText(current.Status) !== 'Open') {
     throw new Error(`${REFUSED_NOT_DRAFT} This document has status ${statusWord(current.Status)}.`);
   }
+  // A document printed or sent (to the customer, or a quote by e-mail) has had effect outside NAV: never deleted. The
+  // standard pages do not show the field; when a published page does, it decides.
+  if (page.type.properties.has('No_Printed') && positive(current.No_Printed)) {
+    throw new Error(`${REFUSED_NOT_DRAFT} This document has been printed or sent.`);
+  }
   const path = entityPath(input.company, page.service, page.type, current);
   if (kind === 'sales_order') {
     const lines = page.lines!;
@@ -440,9 +447,47 @@ export function journalName(value: string, what: 'template' | 'batch'): string {
   return name;
 }
 
+/** The journal template types lines may be added to: never Payments, whose journals are exported to the bank. */
+const JOURNAL_TYPES_ALLOWED: readonly string[] = ['General', 'Cash Receipts'];
+const JOURNAL_TYPE_WORDS: readonly string[] = ['General', 'Sales', 'Purchases', 'Cash Receipts', 'Payments', 'Assets', 'Intercompany', 'Jobs'];
+
+/**
+ * The template's type, read through the General Journal Templates (101) right before lines are added: only General and
+ * Cash Receipts. Page 39 does not limit the template over OData, and a Payments template's journal (the Payment Journal's
+ * table) is exported to the bank. Without page 101 the type cannot be told, and nothing is written.
+ */
+async function assertJournalType(client: UpstreamClient, installation: Installation, template: string): Promise<void> {
+  const templates = await requirePage(client, installation, 'journal_template');
+  const answer = record(
+    await client.getWebService(`/${companySegment(installation.company)}/${templates.service}`, {
+      $filter: `Name eq ${filterString(template)}`,
+      $select: 'Name,Type,Recurring',
+      $top: 2,
+    }),
+  );
+  const rows = Array.isArray(answer.value) ? (answer.value as unknown[]).map(record) : [];
+  if (rows.length !== 1) throw new Error(`${REFUSED_NOT_FOUND} No journal template has that code.`);
+  const type = optionText(rows[0]!.Type);
+  if (type === undefined || !JOURNAL_TYPES_ALLOWED.includes(type)) {
+    const word = type !== undefined && JOURNAL_TYPE_WORDS.includes(type) ? type : 'another type';
+    throw new Error(`${REFUSED_JOURNAL_TYPE} This template has type ${word}.`);
+  }
+}
+
+/**
+ * No payment or refund on a vendor or bank line: that is what a payment to someone looks like, and it is never written.
+ * A customer's payment received (Payment against a customer, balanced on the bank) is registered as before.
+ */
+function assertNoPaymentLine(line: NavLineInput): void {
+  const moneyOut = line.documentType === 'Payment' || line.documentType === 'Refund';
+  if (moneyOut && (line.accountType === 'Vendor' || line.accountType === 'Bank Account' || line.balAccountType === 'Vendor')) {
+    throw new Error(REFUSED_PAYMENT_LINE);
+  }
+}
+
 /**
  * Lines in one journal batch (template and batch by their codes) through the General Journal (39) or the Cash Receipt
- * Journal (255). The new lines are numbered after the batch's last line. Nothing is posted: a person posts the journal
+ * Journal (255), when the template is of type General or Cash Receipts (read through page 101 first). The new lines are numbered after the batch's last line. Nothing is posted: a person posts the journal
  * in NAV. Stops at the first failed line and says what was made.
  */
 export async function navAddJournalLines(
@@ -451,9 +496,11 @@ export async function navAddJournalLines(
 ): Promise<unknown> {
   const template = journalName(input.template, 'template');
   const batch = journalName(input.batch, 'batch');
+  input.lines.forEach(assertNoPaymentLine);
   const installation = await readInstallation(client, input.company);
   const page = await requirePage(client, installation, 'journal');
   const bodies = input.lines.map(line => bodyFor(installation.metadata, page.type, JOURNAL_LINE_FIELDS, line, page.definition.title));
+  await assertJournalType(client, installation, template);
   const set = `/${companySegment(input.company)}/${page.service}`;
   const last = record(
     await client.getWebService(set, {
