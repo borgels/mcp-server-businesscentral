@@ -1,10 +1,10 @@
 # mcp-server-businesscentral
 
-A [Model Context Protocol](https://modelcontextprotocol.io) server for the Dynamics 365 Business Central API. It lets an MCP client (Claude or any other MCP-capable assistant) read data from the Dynamics 365 Business Central API v2.0 and, when writes are turned on, do everyday sales and bookkeeping work: customers, vendors and items, quotes, orders and invoices as drafts, posting, journals, customer payments, dimensions and attachments.
+A [Model Context Protocol](https://modelcontextprotocol.io) server for the Dynamics 365 Business Central API. It lets an MCP client (Claude or any other MCP-capable assistant) read data from the Dynamics 365 Business Central API v2.0 and, when writes are turned on, do everyday sales and bookkeeping work: customers, vendors and items, quotes, orders and invoices as drafts, posting, journals, customer payments, dimensions and attachments. On NAV 2013-2018 and Business Central before version 17 it changes customers, vendors, items, contacts, sales and purchase documents and journal lines through the standard pages.
 
 > This is an independent, unofficial project. It is not developed, endorsed or supported by Microsoft.
 
-- Reads by default. The change tools run only with `BC_ENABLE_WRITES=true` (or `policy.enableWrites` in the gateway). None of them touches the chart of accounts, bank accounts, users, permission sets or settings, none moves money, and the only delete is of a document whose status was read as Draft right before.
+- Reads by default. The change tools run only with `BC_ENABLE_WRITES=true` (or `policy.enableWrites` in the gateway). None of them touches the chart of accounts, bank accounts, users, permission sets or settings, none moves money, and the only delete is of a document whose status was read as Draft (Open in NAV) right before.
 - One set of upstream credentials per server instance; the server does no per-user authorization itself (see [Security model](#security-model)).
 - Two transports: stdio for local clients, stateless streamable HTTP for containers and gateways.
 - Embeddable: the `./gateway` export exposes the same tools, validation, policy and audit to a host application.
@@ -64,11 +64,40 @@ An installation that runs at an IT provider (or at the company itself) and publi
 - `BC_API_KEY`: that user's web service access key (or password; at least 16 characters).
 - `BC_BASE_URL`: the API root, `https://<host>:<port>/<instance>/api/v2.0`, or the web services root, `https://<host>:<port>/<instance>/ODataV4`. The other root is derived from it.
 
-The key is sent as Basic. The address must be https and not local: `localhost`, bare names, `.local`, `.internal` and loopback, private, link-local, shared and multicast IP literals are refused. A public name that resolves to a local address is for the embedding host to refuse, since it controls the network the server runs in. The entity tools need API v2.0 (Business Central 17 and later); older NAV versions are read through their published web services. An installation that cannot be reached from outside is not covered by this server alone.
+The key is sent as Basic. The address must be https and not local: `localhost`, bare names, `.local`, `.internal` and loopback, private, link-local, shared and multicast IP literals are refused. A public name that resolves to a local address is for the embedding host to refuse, since it controls the network the server runs in. The entity tools need API v2.0 (Business Central 17 and later); older NAV versions are changed through the standard pages (see below) and read through their published web services. An installation that cannot be reached from outside is not covered by this server alone.
 
 ### Published web services
 
 `list_web_services` reads the service document and the companies under the web services root, and `read_web_service` reads one entity set (a published page or query) in one company. Service names must be plain names (letters, digits and underscores); the company name is quoted and encoded. They are reads only: a published page can change things the change tools never touch (bank details, setup), and that cannot be told from its name, so no change goes through them. Even a read runs the page's own code (its triggers on opening and reading a record), and a published page can read what the entity tools deliberately leave out, such as vendor bank accounts; that is why `read_web_service` is broad. Multi-tenant on-premises installations (`?tenant=`) are not supported.
+
+### Changes in older NAV through the standard pages
+
+NAV 2013-2018 and Business Central before version 17 have no API v2.0, so the entity tools answer not found there. The `nav_*` tools change such an installation through Microsoft's standard pages, published as web services (OData v4) by the IT provider under any service name:
+
+| Tool | Standard page |
+|---|---|
+| `businesscentral_nav_list_pages` | Read: which of the pages below are published in a company, and which are missing. |
+| `businesscentral_nav_create_customer` / `nav_update_customer` | Customer Card (21). No bank details. |
+| `businesscentral_nav_create_vendor` / `nav_update_vendor` | Vendor Card (26). No bank accounts, payment method or creditor number. |
+| `businesscentral_nav_create_item` / `nav_update_item` | Item Card (30). |
+| `businesscentral_nav_create_contact` / `nav_update_contact` | Contact Card (5050). |
+| `businesscentral_nav_create_sales_quote` / `_order` / `_invoice` / `_credit_memo` | Sales Quote (41), Sales Order (42), Sales Invoice (43), Sales Credit Memo (44), with their lines part. Status Open; nothing is posted, released or sent. |
+| `businesscentral_nav_update_sales_document` | Header fields (dates, references) of an open sales document. |
+| `businesscentral_nav_delete_sales_draft` | Delete an open sales document; an order with a shipped or invoiced line is refused. |
+| `businesscentral_nav_create_purchase_invoice` / `nav_delete_purchase_invoice_draft` | Purchase Invoice (51), with its lines. Nothing is posted or paid. |
+| `businesscentral_nav_add_sales_lines` / `nav_add_purchase_lines` | Lines on an existing sales document or purchase invoice in status Open, read right before, numbered after its last line. |
+| `businesscentral_nav_list_customers` / `_vendors` / `_items` / `_contacts` | Read the card pages above: a fixed list of fields per page (no bank or payment fields), with `where`, `fields`, `orderBy`, `descending`, `top`, `skip` and `skipToken`. |
+| `businesscentral_nav_list_sales_documents` / `nav_get_sales_document` | Read open sales documents of one type; one with its lines. |
+| `businesscentral_nav_list_purchase_invoices` / `nav_get_purchase_invoice` | Read open purchase invoices; one with its lines. |
+| `businesscentral_nav_add_journal_lines` | General Journal (39) or Cash Receipt Journal (255): lines in a batch named by template and batch code, numbered after the batch's last line. Only a General or Cash Receipts template, read first through the General Journal Templates (101); no payment or refund on a vendor or bank line. Nothing is posted. |
+
+- **Told by object id, never by name.** When the page Web Services (810) is published too, its rows give each service's object type and id, and only a service published from the right page id is used; a copy under another id (50021) is refused. Without it, a service is told by its key and fields in `$metadata`, never by having one of the payment journal's fields, and a document page also by the document type of a record it shows (so a document page that shows no document yet needs page 810). The IT provider gets one sentence naming the page to publish.
+- **Fixed fields.** Each tool maps its own input fields to the page's field names; a field the published page lacks (a field added in a later version) is refused before anything is sent. Bank and payment fields (bank account, IBAN, SWIFT, preferred bank account, payment method, creditor number, payment reference, the recipient's bank account, pay-to) are not in any list, and a last check refuses any body that has one.
+- **Never:** the chart of accounts, users, permissions or setup; posting (the standard pages have no posting action over OData in these versions: a person posts in NAV); moving money (the Payment Journal, 256, is not used, and no line goes into a Payments template); deleting anything but a document in status Open, read right before, with that read's etag (and never one that was printed or sent: a sales document only when its page shows `No_Printed` and the value is 0, so without that field nothing is deleted; a purchase invoice never with `No_Printed` above 0). Posted documents are on other pages and cannot be reached.
+- **Versions.** Every update and delete carries the etag just read (If-Match). Option values are sent as plain strings, or as enum members when `$metadata` describes the option as an enum.
+- **Answers.** A change answers the record's number and the tool's own fields, never the rest of the page (a card page shows bank fields too).
+
+The company's own published pages stay reads only (`read_web_service`).
 
 ## Quick start
 
