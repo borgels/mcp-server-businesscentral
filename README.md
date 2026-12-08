@@ -99,7 +99,7 @@ Add `BC_ENABLE_WRITES=true` to allow changes. A token from Microsoft Entra lasts
 
 - Every caller acts with the rights of one app or user in Business Central. Give it the smallest permission set that works (D365 READ for reads only), and put per-user access control in a gateway in front of the server.
 - The token is sent only to the Business Central API, and is redacted from errors, logs, the audit log and every result.
-- Text from Business Central is treated as data, not as instructions.
+- Text from Business Central can be written by anyone with access to it, so treat it as untrusted input.
 - Customers, vendors and documents contain personal data, which reaches the language model your client uses.
 
 The security model and threat model are in [docs/security.md](docs/security.md). Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
